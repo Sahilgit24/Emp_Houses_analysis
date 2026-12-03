@@ -10,6 +10,9 @@ export const WEIGHT_API_ENDPOINTS = {
 };
 
 const REPORT_CONCURRENCY = 4;
+// A single ULB loads today's small live reports first, then the large 30-day reports.
+export const LIVE_REPORT_CONCURRENCY = 8;
+export const HISTORY_REPORT_CONCURRENCY = 6;
 const ULB_CONCURRENCY = 4;
 
 // Short-lived in-memory cache of raw API payloads, so switching back to a recently loaded ULB
@@ -148,10 +151,11 @@ export async function fetchEmployeeReport(appId, employee, {signal, fetcher, liv
     return releaseRawPayloadReferences(normalized);
 }
 
+// live: true loads each employee's today-only live report instead of the 30-day report.
 export async function fetchEmployeeReports(
     appId,
     employees,
-    {signal, fetcher, onProgress, concurrency = REPORT_CONCURRENCY} = {},
+    {signal, fetcher, onProgress, concurrency = REPORT_CONCURRENCY, live = false} = {},
 ) {
     if (!Array.isArray(employees)) {
         throw new Error("Employee reports require an employee list.");
@@ -170,7 +174,7 @@ export async function fetchEmployeeReports(
             try {
                 reports[index] = {
                     employee,
-                    data: await fetchEmployeeReport(appId, employee, {signal, fetcher}),
+                    data: await fetchEmployeeReport(appId, employee, {signal, fetcher, live}),
                 };
             } catch (error) {
                 if (signal?.aborted) throw error;

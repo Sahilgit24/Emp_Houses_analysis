@@ -73,7 +73,7 @@ export function liveCollectionPattern(totals) {
     return [
         {key: "inside", label: "Collected inside assigned Beat", color: "#16a34a"},
         {key: "outside", label: "Collected outside assigned Beat", color: "#f97316"},
-        {key: "other", label: "Collected by other / unverified", color: "#2563eb"},
+        {key: "other", label: "Collected by other / unknown scanner", color: "#2563eb"},
         {key: "not_scanned_today", label: "Not scanned today", color: "#dc2626"},
     ].map((item) => {
         const count = counts[item.key] || 0;

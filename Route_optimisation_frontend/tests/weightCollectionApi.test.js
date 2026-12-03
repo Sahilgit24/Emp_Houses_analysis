@@ -211,6 +211,19 @@ test("live: true reads today's live report with the same headers", async () => {
     assert.deepEqual(request.options.headers, {AppId: "3076", userId: "39"});
 });
 
+test("fetchEmployeeReports with live: true loads every employee's live report", async () => {
+    const urls = [];
+    const result = await fetchEmployeeReports("3076", [{id: "1", name: "One"}, {id: "2", name: "Two"}], {
+        live: true,
+        fetcher: async (url, options) => {
+            urls.push(url);
+            return response(employeeReport(Number(options.headers.userId)));
+        },
+    });
+    assert.equal(result.reports.length, 2);
+    assert.deepEqual(urls, [WEIGHT_API_ENDPOINTS.liveEmployeeReport, WEIGHT_API_ENDPOINTS.liveEmployeeReport]);
+});
+
 test("an employee report records when it was downloaded", async () => {
     const before = Date.now();
     const normalized = await fetchEmployeeReport("3076", {id: "39", name: "Rahul"}, {

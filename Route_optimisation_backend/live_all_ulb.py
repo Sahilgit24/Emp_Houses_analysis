@@ -55,7 +55,9 @@ def _env_int(name, default, minimum=1):
         return default
 
 
-REPORT_WORKERS = _env_int("LIVE_ALL_ULB_REPORT_WORKERS", 24)
+# Kept low: the same API server also answers the single-ULB page, which slows down badly when
+# this loader sends many parallel requests.
+REPORT_WORKERS = _env_int("LIVE_ALL_ULB_REPORT_WORKERS", 8)
 EMPLOYEE_LIST_WORKERS = _env_int("LIVE_ALL_ULB_LIST_WORKERS", 8)
 REFRESH_MINUTES = _env_int("LIVE_ALL_ULB_REFRESH_MINUTES", 5, minimum=2)
 # On by default now that reports come from the today-only live API. Set LIVE_ALL_ULB_ENABLED=0

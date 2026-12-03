@@ -50,6 +50,32 @@ function coordinateKey(point) {
     return `${point.lat.toFixed(7)},${point.lon.toFixed(7)}`;
 }
 
+/**
+ * Real houses across Beats: a House ID listed in several Beats counts once.
+ * Returns {houses, listedRows, shared}.
+ */
+export function countUniqueHouses(beats = []) {
+    const listings = new Map();
+    let listedRows = 0;
+    let unnamed = 0;
+    beats.forEach((beat) => {
+        (beat.houses || []).forEach((house) => {
+            listedRows += 1;
+            const id = house.houseId ?? house.house_id;
+            if (id == null || id === "") {
+                unnamed += 1;
+                return;
+            }
+            listings.set(String(id), (listings.get(String(id)) || 0) + 1);
+        });
+    });
+    return {
+        houses: listings.size + unnamed,
+        listedRows,
+        shared: [...listings.values()].filter((count) => count > 1).length,
+    };
+}
+
 export function beatHasHouseRecords(beat) {
     const hasReportedCounts = beat.totalScannedHouses != null ||
         beat.totalNotScannedHouses != null;

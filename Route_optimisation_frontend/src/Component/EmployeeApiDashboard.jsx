@@ -1,7 +1,6 @@
 import {useEffect, useMemo, useState} from "react";
 import {
     analyzeHouseCoverage,
-    analyzeOutsideBeatCollections,
     getReportWindowDays,
     getHighPriorityAttentionHouses,
     getNextCollectionPriorities,
@@ -11,8 +10,13 @@ import {
     summarizeDailyEmployeeReport,
     summarizeWeeklyCoverageTrend,
     WEEKLY_TREND_STABLE_BAND_PP,
+    groupHousesByScanGap,
+    INTERMEDIATE_MAX_GAP_DAYS,
+    REGULAR_MAX_GAP_DAYS,
 } from "../data/employeePerformance.js";
 import AnalysisHouseMapDialog from "./AnalysisHouseMapDialog.jsx";
+import {buildDailyCollectionOverview} from "../data/dailyCollectionOverview.js";
+import {BEAT_LIMIT_METERS, collectEmployeeHouseZones, summarizeGpsOutsideBeat} from "../data/beatLocation.js";
 import {
     Activity,
     ArrowDownRight,
@@ -51,14 +55,6 @@ function formatDate(value) {
     return new Date(`${value.slice(0, 10)}T00:00:00Z`).toLocaleDateString(undefined, {
         day: "numeric",
         month: "short",
-        year: "numeric",
-        timeZone: "UTC",
-    });
-}
-
-function formatMonth(value) {
-    return new Date(`${value}-01T00:00:00Z`).toLocaleDateString(undefined, {
-        month: "long",
         year: "numeric",
         timeZone: "UTC",
     });
@@ -153,9 +149,9 @@ function DeltaBadge({value, children}) {
 }
 
 /** One collection-pattern finding: icon, headline number, share of Beat houses, original sentence. */
-function PatternTile({icon: Icon, tone, title, value, share, total, className = "", children}) {
-    return (
-        <li className={`pattern-tile tone-${tone} ${className}`}>
+function PatternTile({icon: Icon, tone, title, value, share, total, className = "", onClick, children}) {
+    const content = (
+        <>
             <div className="flex items-start gap-3">
                 <span className="stat-icon" aria-hidden="true"><Icon/></span>
                 <div className="min-w-0 flex-1">
@@ -165,6 +161,19 @@ function PatternTile({icon: Icon, tone, title, value, share, total, className = 
             </div>
             {share != null && <MiniBar value={share} total={total} tone={tone}/>}
             <p className="mt-2 text-sm leading-5 text-slate-600">{children}</p>
+        </>
+    );
+    return (
+        <li className={`pattern-tile tone-${tone} ${className}`} style={onClick ? {padding: 0} : undefined}>
+            {onClick ? (
+                <button
+                    type="button"
+                    onClick={onClick}
+                    className="block h-full w-full rounded-[inherit] p-4 text-left transition hover:bg-slate-50 hover:shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-slate-500"
+                >
+                    {content}
+                </button>
+            ) : content}
         </li>
     );
 }
@@ -473,6 +482,13 @@ export default function EmployeeApiDashboard({
             : null,
         [beat, effectiveEndDate],
     );
+    const dailyOverview = useMemo(
+        () => beat && effectiveStartDate && effectiveEndDate
+            ? buildDailyCollectionOverview(beat.houses, routes, beat.assignedEmployee.id, effectiveStartDate, effectiveEndDate)
+            : null,
+        [beat, effectiveEndDate, effectiveStartDate, routes],
+    );
+    const selectedDay = dailyOverview?.days.find((day) => day.date === effectiveEndDate) || null;
     // Coverage for each full 7-day week of the selected period, oldest first.
     const weeklyCoverage = useMemo(() => {
         if (!beat || !effectiveStartDate || !effectiveEndDate) return [];
@@ -496,15 +512,39 @@ export default function EmployeeApiDashboard({
         });
     }, [beat, effectiveEndDate, effectiveStartDate, otherBeats]);
     const weeklyTrend = useMemo(() => summarizeWeeklyCoverageTrend(weeklyCoverage), [weeklyCoverage]);
-    const outsideBeatAnalysis = useMemo(
-        () => analyzeOutsideBeatCollections(
-            analysisRoutes,
-            otherBeats,
-            beat?.assignedEmployee?.id,
-            effectiveStartDate,
-            effectiveEndDate,
-        ),
-        [analysisRoutes, beat, effectiveEndDate, effectiveStartDate, otherBeats],
+    // Houses this employee scanned (in any Beat's list), by where they lie relative to his fence:
+    // within BEAT_LIMIT_METERS is his Beat; further away is collected outside the Beat.
+    const beatZones = useMemo(
+        () => beat
+            ? collectEmployeeHouseZones(beats, beat.assignedEmployee.id, {
+                fromDate: effectiveStartDate,
+                toDate: effectiveEndDate,
+                fencePolygons: beat.fencePolygons,
+            })
+            : null,
+        [beat, beats, effectiveEndDate, effectiveStartDate],
+    );
+    const outsideBeatAnalysis = useMemo(() => {
+        const byBeat = new Map();
+        (beatZones?.outside || []).forEach((item) => {
+            const listing = item.listedIn.find((entry) => entry.beatId !== beat?.id) || item.listedIn[0];
+            const key = item.inOwnList && item.listedIn.length === 1 ? "own" : listing.beatId;
+            const name = key === "own" ? "My Beat list (house lies outside the fence)" : listing.beatName;
+            if (!byBeat.has(key)) byBeat.set(key, {beatId: key, beatName: name, items: []});
+            byBeat.get(key).items.push(item);
+        });
+        return {
+            totalHouses: beatZones?.outside.length || 0,
+            nearHouses: beatZones?.near.length || 0,
+            unknownHouses: beatZones?.unknown.length || 0,
+            byBeat: [...byBeat.values()]
+                .map((group) => ({...group, count: group.items.length}))
+                .sort((a, b) => b.count - a.count),
+        };
+    }, [beat?.id, beatZones]);
+    const gpsOutsideBeat = useMemo(
+        () => beat && effectiveEndDate ? summarizeGpsOutsideBeat(beat.routes, beat.fencePolygons, effectiveEndDate) : null,
+        [beat, effectiveEndDate],
     );
     const historicalRoutes = useMemo(
         () => (beat?.routes || []).filter((route) =>
@@ -563,6 +603,11 @@ export default function EmployeeApiDashboard({
     const collectionPatterns = useMemo(
         () => summarizeCollectionPatterns(historicalHouseCoverage),
         [historicalHouseCoverage],
+    );
+    const scanGapStartDate = beat?.fromDate || effectiveStartDate;
+    const scanGapGroups = useMemo(
+        () => groupHousesByScanGap(historicalHouseCoverage.details, scanGapStartDate, effectiveEndDate),
+        [effectiveEndDate, historicalHouseCoverage, scanGapStartDate],
     );
     const attentionCounts = useMemo(() => {
         const counts = {regular: 0, lowFrequency: 0, needsAttention: 0, overdue: 0, withHistory: 0};
@@ -635,6 +680,28 @@ export default function EmployeeApiDashboard({
             (category === "remaining" && detail.collectionCategory === "remaining")),
         category, beat.assignedEmployee.id,
     );
+    const openScanGapMap = (group) => {
+        const config = {
+            regular: ["Scanned regularly", "own", `never more than ${REGULAR_MAX_GAP_DAYS} days between scans`],
+            intermediate: ["Intermediate gap", "attention", `longest gap between scans of ${REGULAR_MAX_GAP_DAYS + 1} to ${INTERMEDIATE_MAX_GAP_DAYS} days`],
+            long: ["Long gap", "remaining", `went more than ${INTERMEDIATE_MAX_GAP_DAYS} days without a scan at least once`],
+            notScanned: ["Never scanned", "remaining", "no scan in this period"],
+        }[group];
+        const [label, markerStatus, rule] = config;
+        const details = scanGapGroups[group].slice().sort((a, b) =>
+            (b.longestGapDays ?? 0) - (a.longestGapDays ?? 0) ||
+            String(a.house.houseId).localeCompare(String(b.house.houseId)));
+        openHouseMap(
+            `${label} (${formatNumber(details.length)})`,
+            `Houses in ${beat.beatName} that ${rule}, from ${formatDate(scanGapStartDate)} to ${formatDate(effectiveEndDate)}. Select a house to highlight it on the map and view its details.`,
+            details.map((detail) => ({
+                ...toHouseMapRows([detail], label, markerStatus)[0],
+                detailText: group === "notScanned"
+                    ? "No scan in this period"
+                    : `Longest gap: ${formatNumber(detail.longestGapDays)} days · scanned on ${formatNumber(detail.collectionDays)} days`,
+            })),
+        );
+    };
     const openCoverageMap = (coverage, category, label, periodLabel) => {
         const details = collectionHouseDetails(coverage, category);
         const statusLabel = category === "own"
@@ -650,26 +717,16 @@ export default function EmployeeApiDashboard({
             toHouseMapRows(details, statusLabel, category === "all" ? "own" : category),
         );
     };
-    const outsideBeatMapRows = (item) => {
-        const outsideBeat = otherBeats.find((otherBeat) => otherBeat.id === item.beatId);
-        const houseIds = new Set(item.houseIds);
-        return (outsideBeat?.houses || [])
-            .filter((house) => houseIds.has(house.houseId))
-            .sort((a, b) =>
-                (a.history?.collectionDates?.[0] || a.houseId).localeCompare(
-                    b.history?.collectionDates?.[0] || b.houseId,
-                ) || a.houseId.localeCompare(b.houseId)
-            )
-            .map((house) => ({
-                house,
-                statusLabel: `Collected outside ${beat.beatName}`,
-                lastScannedDate: house.history?.lastCollectionAt?.slice(0, 10) ||
-                    house.scanningDate?.slice(0, 10) || null,
-                scannerName: null,
-                beatName: item.beatName,
-                markerStatus: "own",
-            }));
-    };
+    const zoneMapRows = (items, statusLabel, markerStatus) => items.map((item) => ({
+        house: item.house,
+        statusLabel,
+        lastScannedDate: item.dates.at(-1) || null,
+        scannerName: beat.assignedEmployee.name,
+        beatName: item.listedIn.map((entry) => entry.beatName).join(", "),
+        detailText: `${formatNumber(item.distanceMeters)} m outside ${beat.beatName} · collected on ${formatNumber(item.dates.length)} day(s)`,
+        markerStatus,
+    }));
+    const outsideBeatMapRows = (group) => zoneMapRows(group.items, `Collected outside ${beat.beatName}`, "remaining");
 
     if (selectedEmployeeId === ALL_EMPLOYEES) {
         return (
@@ -914,6 +971,14 @@ export default function EmployeeApiDashboard({
                             <p className="mt-1 text-sm text-slate-600">
                                 Counts each HouseId once using its ScanningDates entry for this date.
                             </p>
+                            {selectedDay?.bulkHouses > 0 && (
+                                <p role="note" className="mt-2 rounded border border-amber-300 bg-amber-50 p-2 text-xs text-amber-900">
+                                    {formatNumber(selectedDay.bulkHouses)} of the {formatNumber(selectedDay.collected)} houses on this date were stamped in {formatNumber(selectedDay.bulkBatchCount)} bulk batch{selectedDay.bulkBatchCount === 1 ? "" : "es"} (largest: {formatNumber(selectedDay.largestBatch)} houses at exactly {selectedDay.largestBatchTime}). Houses marked together in the same second were not scanned one by one, so this count may be higher than the work done.
+                                    {selectedDay.gpsPoints
+                                        ? ` GPS on this date: ${formatNumber(selectedDay.gpsPoints)} points, ${selectedDay.firstGpsTime.slice(0, 5)}–${selectedDay.lastGpsTime.slice(0, 5)}.`
+                                        : " No GPS route point was recorded on this date."}
+                                </p>
+                            )}
                             <div className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
                                 <Card
                                     label="Total Houses"
@@ -934,6 +999,13 @@ export default function EmployeeApiDashboard({
                                     detail="Unique houses scanned on this date ÷ total houses."
                                 />
                             </div>
+                            {gpsOutsideBeat && (
+                                <p className={`mt-3 rounded border p-2 text-xs ${gpsOutsideBeat.percent >= 20 ? "border-amber-300 bg-amber-50 text-amber-900" : "border-slate-200 bg-white text-slate-700"}`}>
+                                    {gpsOutsideBeat.points
+                                        ? <>GPS outside the Beat on this date: <span className="font-semibold">{formatNumber(gpsOutsideBeat.outside)} of {formatNumber(gpsOutsideBeat.points)} points ({formatNumber(gpsOutsideBeat.percent, 1)}%)</span> were more than {gpsOutsideBeat.limitMeters} m outside the boundary of {beat.beatName}.</>
+                                        : "No GPS points on this date, so time outside the Beat cannot be measured."}
+                                </p>
+                            )}
                         </div>
                     )}
                     <p className="rounded border border-slate-200 bg-white p-3 text-sm text-slate-700">
@@ -1049,79 +1121,85 @@ export default function EmployeeApiDashboard({
                     <div>
                         <h2 className="section-heading text-lg font-semibold text-slate-900"><SectionIcon icon={MapPinned} tone="violet"/>My Collection Outside My Beat</h2>
                         <p className="mt-1 text-xs text-slate-600">
-                            Counts distinct houses in other loaded Beats scanned by this employee&apos;s ScannerUserId. This does not affect My Beat coverage.
+                            Houses {beat.assignedEmployee.name} scanned in this period, in any Beat&apos;s list, by where they lie relative to the boundary of {beat.beatName}. Within {BEAT_LIMIT_METERS} m of the boundary still counts as My Beat, and Rebuild Beat Geofence brings those houses inside the fence, unless they sit in a neighbouring Beat&apos;s area that holds more of its own houses (then the area stays with the neighbour and the rebuild lists them). More than {BEAT_LIMIT_METERS} m away is collected outside My Beat.
                         </p>
                     </div>
-                    <button
-                        type="button"
-                        disabled={!beats.length || !outsideBeatAnalysis.totalHouses}
-                        onClick={() => openHouseMap(
-                            `Collected outside My Beat (${formatNumber(outsideBeatAnalysis.totalHouses)})`,
-                            `Houses collected by ${beat.assignedEmployee.name} in other loaded Beats during the selected reporting period.`,
-                            outsideBeatAnalysis.byBeat.flatMap((item) => outsideBeatMapRows(item)),
-                            outsideBeatAnalysis.byBeat.flatMap((item) =>
-                                otherBeats.find((otherBeat) => otherBeat.id === item.beatId)?.fencePolygons || []
-                            ),
-                        )}
-                        className="mt-3 rounded border border-slate-200 bg-white px-3 py-2 text-left text-sm font-semibold text-slate-800 transition hover:border-green-300 hover:bg-green-50 disabled:cursor-not-allowed disabled:opacity-50"
-                    >
-                        Total outside-Beat houses: {beats.length > 1
-                            ? formatNumber(outsideBeatAnalysis.totalHouses)
-                            : "Unavailable"} · View map
-                    </button>
-                    <div className="mt-2 max-h-56 overflow-auto rounded border border-slate-200">
-                        <table className="w-full min-w-[650px] text-left text-sm">
-                            <thead className="sticky top-0 bg-slate-50 text-xs font-semibold text-slate-600">
-                                <tr><th className="p-3">Other Beat</th><th className="p-3">Distinct houses</th><th className="p-3">House IDs</th></tr>
-                            </thead>
-                            <tbody>
-                                {outsideBeatAnalysis.byBeat.map((item) => (
-                                    <tr key={item.beatId} className="border-t border-slate-100">
-                                        <td className="p-3">{item.beatName}</td>
-                                        <td className="p-3">
-                                            <button
-                                                type="button"
-                                                onClick={() => openHouseMap(
-                                                    `${item.beatName} (${formatNumber(item.count)} houses)`,
-                                                    `Houses collected by ${beat.assignedEmployee.name} in ${item.beatName}.`,
-                                                    outsideBeatMapRows(item),
-                                                    otherBeats.find((otherBeat) => otherBeat.id === item.beatId)?.fencePolygons || [],
-                                                )}
-                                                className="font-semibold text-green-800 underline decoration-green-300 underline-offset-2 hover:text-green-950"
-                                            >
-                                                {formatNumber(item.count)} · View map
-                                            </button>
-                                        </td>
-                                        <td className="p-3">
-                                            <button
-                                                type="button"
-                                                onClick={() => openHouseMap(
-                                                    `${item.beatName} (${formatNumber(item.count)} houses)`,
-                                                    `Houses collected by ${beat.assignedEmployee.name} in ${item.beatName}.`,
-                                                    outsideBeatMapRows(item),
-                                                    otherBeats.find((otherBeat) => otherBeat.id === item.beatId)?.fencePolygons || [],
-                                                )}
-                                                className="text-left text-green-800 underline decoration-green-300 underline-offset-2 hover:text-green-950"
-                                            >
-                                                {item.houseIds.slice(0, 12).join(", ")}{item.houseIds.length > 12
-                                                    ? ` and ${formatNumber(item.houseIds.length - 12)} more`
-                                                    : ""}
-                                            </button>
-                                        </td>
-                                    </tr>
-                                ))}
-                                {!outsideBeatAnalysis.byBeat.length && (
-                                    <EmptyRow columns={3}>{beats.length > 1
-                                        ? "No outside-Beat collection by this employee could be verified in this period."
-                                        : "No other Beat reports are available for this employee in the selected ULB."}</EmptyRow>
-                                )}
-                            </tbody>
-                        </table>
-                    </div>
-                    {outsideBeatAnalysis.unmatchedScanCount > 0 && (
-                        <p className="mt-2 text-xs text-slate-500">
-                            {formatNumber(outsideBeatAnalysis.unmatchedScanCount)} scan(s) by this employee could not be matched to exactly one house in another loaded Beat and are not included.
+                    {!beat.fencePolygons?.length ? (
+                        <p className="mt-3 rounded border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">
+                            This Beat has no valid boundary, so collection outside the Beat cannot be measured.
                         </p>
+                    ) : (
+                        <>
+                            <div className="mt-3 grid gap-3 sm:grid-cols-3">
+                                <Card
+                                    label="Inside My Beat"
+                                    value={formatNumber(beatZones?.inside.length || 0)}
+                                    tone="text-green-700"
+                                    detail="Inside the boundary."
+                                />
+                                <Card
+                                    label={`Within ${BEAT_LIMIT_METERS} m of the boundary`}
+                                    value={formatNumber(outsideBeatAnalysis.nearHouses)}
+                                    tone="text-amber-700"
+                                    detail="Counts as My Beat; Rebuild Beat Geofence adds them unless the neighbouring Beat has more of its own houses in that spot."
+                                    onClick={outsideBeatAnalysis.nearHouses ? () => openHouseMap(
+                                        `Within ${BEAT_LIMIT_METERS} m of the boundary (${formatNumber(outsideBeatAnalysis.nearHouses)})`,
+                                        `Houses ${beat.assignedEmployee.name} collected just outside ${beat.beatName}. They count as My Beat and a fence rebuild brings them inside.`,
+                                        zoneMapRows(beatZones.near, `Within ${BEAT_LIMIT_METERS} m of ${beat.beatName}`, "attention"),
+                                    ) : undefined}
+                                />
+                                <Card
+                                    label="Collected outside My Beat"
+                                    value={formatNumber(outsideBeatAnalysis.totalHouses)}
+                                    tone="text-red-700"
+                                    detail={`More than ${BEAT_LIMIT_METERS} m outside the boundary.`}
+                                    onClick={outsideBeatAnalysis.totalHouses ? () => openHouseMap(
+                                        `Collected outside My Beat (${formatNumber(outsideBeatAnalysis.totalHouses)})`,
+                                        `Houses ${beat.assignedEmployee.name} collected more than ${BEAT_LIMIT_METERS} m outside ${beat.beatName} in the selected reporting period.`,
+                                        zoneMapRows(beatZones.outside, `Collected outside ${beat.beatName}`, "remaining"),
+                                    ) : undefined}
+                                />
+                            </div>
+                            <div className="mt-3 max-h-56 overflow-auto rounded border border-slate-200">
+                                <table className="w-full min-w-[650px] text-left text-sm">
+                                    <thead className="sticky top-0 bg-slate-50 text-xs font-semibold text-slate-600">
+                                        <tr><th className="p-3">Beat list the house is in</th><th className="p-3">Houses outside My Beat</th><th className="p-3">House IDs (furthest first)</th></tr>
+                                    </thead>
+                                    <tbody>
+                                        {outsideBeatAnalysis.byBeat.map((group) => (
+                                            <tr key={group.beatId} className="border-t border-slate-100">
+                                                <td className="p-3">{group.beatName}</td>
+                                                <td className="p-3">
+                                                    <button
+                                                        type="button"
+                                                        onClick={() => openHouseMap(
+                                                            `${group.beatName} (${formatNumber(group.count)} houses)`,
+                                                            `Houses ${beat.assignedEmployee.name} collected more than ${BEAT_LIMIT_METERS} m outside ${beat.beatName}, listed in ${group.beatName}.`,
+                                                            outsideBeatMapRows(group),
+                                                        )}
+                                                        className="font-semibold text-red-800 underline decoration-red-300 underline-offset-2 hover:text-red-950"
+                                                    >
+                                                        {formatNumber(group.count)} · View map
+                                                    </button>
+                                                </td>
+                                                <td className="p-3 text-slate-700">
+                                                    {group.items.slice(0, 12).map((item) => `${item.house.houseId} (${formatNumber(item.distanceMeters)} m)`).join(", ")}
+                                                    {group.items.length > 12 ? ` and ${formatNumber(group.items.length - 12)} more` : ""}
+                                                </td>
+                                            </tr>
+                                        ))}
+                                        {!outsideBeatAnalysis.byBeat.length && (
+                                            <EmptyRow columns={3}>No house was collected more than {BEAT_LIMIT_METERS} m outside My Beat in this period.</EmptyRow>
+                                        )}
+                                    </tbody>
+                                </table>
+                            </div>
+                            {outsideBeatAnalysis.unknownHouses > 0 && (
+                                <p className="mt-2 text-xs text-slate-500">
+                                    {formatNumber(outsideBeatAnalysis.unknownHouses)} collected house(s) have no coordinates and are not placed.
+                                </p>
+                            )}
+                        </>
                     )}
                 </section>
 
@@ -1283,64 +1361,53 @@ export default function EmployeeApiDashboard({
                     <div>
                         <h2 id="collection-pattern-heading" className="section-heading text-lg font-semibold text-slate-900"><SectionIcon icon={Repeat} tone="violet"/>Collection Pattern</h2>
                         <p className="mt-1 max-w-3xl text-sm leading-5 text-slate-600">
-                            These summaries use all available scan history through {formatDate(effectiveEndDate)}. Long gaps describe timing patterns only; they do not prove a house was deliberately skipped.
+                            Houses grouped by the longest gap between their scans over the report period, {formatDate(scanGapStartDate)} to {formatDate(effectiveEndDate)}, counting the days before the first scan and after the last. Select a box to see its houses on the map.
                         </p>
                     </div>
                     <ul className="mt-3 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
                         <PatternTile
-                            icon={Repeat}
+                            icon={CircleCheck}
                             tone="emerald"
-                            title="Scanned on multiple days"
-                            value={formatNumber(collectionPatterns.repeatedlyCollected)}
-                            share={collectionPatterns.repeatedlyCollected}
+                            title="Scanned regularly"
+                            value={formatNumber(scanGapGroups.regular.length)}
+                            share={scanGapGroups.regular.length}
                             total={totalHouses}
+                            onClick={() => openScanGapMap("regular")}
                         >
-                            {formatNumber(collectionPatterns.repeatedlyCollected)} houses have scans recorded on more than one date.
-                        </PatternTile>
-                        <PatternTile
-                            icon={TrendingUp}
-                            tone="amber"
-                            title="Scanned less often than typical"
-                            value={historicalHouseCoverage.typicalScanCount == null ? null : formatNumber(collectionPatterns.lowFrequency)}
-                            share={historicalHouseCoverage.typicalScanCount == null ? null : collectionPatterns.lowFrequency}
-                            total={totalHouses}
-                        >
-                            {historicalHouseCoverage.typicalScanCount == null
-                                ? "There is not enough scan history to estimate a typical Beat baseline."
-                                : `${formatNumber(collectionPatterns.lowFrequency)} houses have fewer than half the typical ${formatNumber(historicalHouseCoverage.typicalScanCount, 1)} recorded scans per house.`}
+                            Never more than {REGULAR_MAX_GAP_DAYS} days between scans: collected daily or every other day.
                         </PatternTile>
                         <PatternTile
                             icon={Clock3}
-                            tone="violet"
-                            title="Repeated long gaps between scans"
-                            value={collectionPatterns.recordedHouseDays ? formatNumber(collectionPatterns.recurringLongGaps) : null}
-                            share={collectionPatterns.recordedHouseDays ? collectionPatterns.recurringLongGaps : null}
+                            tone="amber"
+                            title="Intermediate gap"
+                            value={formatNumber(scanGapGroups.intermediate.length)}
+                            share={scanGapGroups.intermediate.length}
                             total={totalHouses}
+                            onClick={() => openScanGapMap("intermediate")}
                         >
-                            {collectionPatterns.recordedHouseDays
-                                ? `${formatNumber(collectionPatterns.recurringLongGaps)} houses have at least two gaps longer than 1.5 times their own usual gap between scans.`
-                                : "There is not enough scan history to check for repeated gaps."}
+                            Longest gap between scans of {REGULAR_MAX_GAP_DAYS + 1} to {INTERMEDIATE_MAX_GAP_DAYS} days.
                         </PatternTile>
                         <PatternTile
                             icon={CircleAlert}
                             tone="red"
-                            title="No scan in the available report"
-                            value={formatNumber(collectionPatterns.noRecordedCollection)}
-                            share={collectionPatterns.noRecordedCollection}
+                            title="Long gap"
+                            value={formatNumber(scanGapGroups.long.length)}
+                            share={scanGapGroups.long.length}
                             total={totalHouses}
+                            onClick={() => openScanGapMap("long")}
                         >
-                            {formatNumber(collectionPatterns.noRecordedCollection)} houses have no ScanningDates entry in the report history. This does not establish that a house was never cleaned.
+                            Went more than {INTERMEDIATE_MAX_GAP_DAYS} days without a scan at least once.
                         </PatternTile>
                         <PatternTile
-                            icon={CalendarDays}
-                            tone="blue"
-                            title="Month with the most recorded activity"
-                            value={collectionPatterns.busiestMonth ? formatMonth(collectionPatterns.busiestMonth.month) : null}
-                            className="sm:col-span-2 xl:col-span-4"
+                            icon={UserX}
+                            tone="slate"
+                            title="Never scanned"
+                            value={formatNumber(scanGapGroups.notScanned.length)}
+                            share={scanGapGroups.notScanned.length}
+                            total={totalHouses}
+                            onClick={() => openScanGapMap("notScanned")}
                         >
-                            {collectionPatterns.busiestMonth
-                                ? `${formatMonth(collectionPatterns.busiestMonth.month)} had the most recorded house-days (${formatNumber(collectionPatterns.busiestMonth.houseDays)}). A house scanned on one date counts as one house-day.`
-                                : "Not enough historical periods are available to compare months."}
+                            No scan at all in this period.
                         </PatternTile>
                     </ul>
                 </section>

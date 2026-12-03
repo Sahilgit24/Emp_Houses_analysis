@@ -1,6 +1,7 @@
 import {useEffect, useState} from "react";
 import {CalendarRange, ChevronDown, RefreshCw, SlidersHorizontal} from "lucide-react";
 import {ALL_ULBS, LIVE_DATE} from "@/hooks/useWeightCollectionData.js";
+import {countUniqueHouses} from "@/data/beatApiData.js";
 
 function formatTime(value) {
     const time = Date.parse(value || "");
@@ -193,8 +194,12 @@ export default function FilterBar({data, onSelectAllUlbs}) {
         refreshData,
         dataFetchedAt,
         dataRefreshStartedAt,
+        historyLoading,
+        historyProgress,
+        historyErrorCount,
     } = data;
     const allUlbSummary = liveAllUlb?.data;
+    const houseCount = beatData ? countUniqueHouses(beatData.beats) : null;
     const invalidBoundaryCount = beatData?.beats.filter((beat) => beat.geofenceIssues?.length).length || 0;
     // On small screens the filter fields can be collapsed to a one-line summary.
     const [filtersOpen, setFiltersOpen] = useState(
@@ -410,7 +415,8 @@ export default function FilterBar({data, onSelectAllUlbs}) {
                                                                 {employeeList.employees.some((employee) => employee.hasBeat === false)
                                                                     ? ` (only employees with a Beat have reports)`
                                                                     : ""}
-                                                                {beatData ? ` · ${beatData.beats.reduce((total, beat) => total + beat.totalHouses, 0).toLocaleString()} houses` : ""}.
+                                                                {houseCount ? ` · ${houseCount.houses.toLocaleString()} houses` : ""}
+                                                                {houseCount?.shared ? ` (${houseCount.shared.toLocaleString()} listed in more than one Beat, counted once)` : ""}.
                                                                 {invalidBoundaryCount > 0
                                                                     ? ` ${invalidBoundaryCount.toLocaleString()} ${invalidBoundaryCount === 1 ? "Beat has" : "Beats have"} an invalid boundary (marked in Employee Analysis).`
                                                                     : ""}
@@ -423,6 +429,22 @@ export default function FilterBar({data, onSelectAllUlbs}) {
                                 max={reportProgress.total}
                                 aria-label={selectedUlbId === ALL_ULBS ? "All-ULB employee report loading progress" : "Employee report loading progress"}
                             />
+                        )}
+                        {selectedUlbId && selectedUlbId !== ALL_ULBS && historyLoading && (
+                            <div role="status" className="mt-1 text-xs text-slate-600">
+                                Today&apos;s activity is ready. Still loading the 30-day history ({historyProgress.completed.toLocaleString()} of {historyProgress.total.toLocaleString()}): coverage, past dates and alerts will update when it finishes.
+                                <progress
+                                    className="mt-1 block h-1 w-full accent-slate-500"
+                                    value={historyProgress.completed}
+                                    max={Math.max(1, historyProgress.total)}
+                                    aria-label="30-day history loading progress"
+                                />
+                            </div>
+                        )}
+                        {selectedUlbId && selectedUlbId !== ALL_ULBS && !historyLoading && historyErrorCount > 0 && (
+                            <p role="alert" className="mt-1 text-xs text-amber-800">
+                                The 30-day history could not be loaded for {historyErrorCount.toLocaleString()} {historyErrorCount === 1 ? "employee" : "employees"}; only today&apos;s data is shown for them. Refresh to try again.
+                            </p>
                         )}
                         {reportErrors.length > 0 && (
                             <details className="mt-1 text-xs text-amber-900">

@@ -14,7 +14,26 @@ import {
     isEmployeeActiveOnDate,
     summarizeCollectionPatterns,
     summarizeDailyEmployeeReport,
+    groupHousesByScanGap,
 } from "../src/data/employeePerformance.js";
+
+test("houses are grouped by their longest gap between scans, including the period edges", () => {
+    const details = [
+        {id: "daily", collectionDates: ["2026-12-01", "2026-12-02", "2026-12-04", "2026-12-06", "2026-12-08", "2026-12-10"]},
+        {id: "weekly", collectionDates: ["2026-12-01", "2026-12-06", "2026-12-10"]},
+        {id: "early-only", collectionDates: ["2026-12-01", "2026-12-02"]},
+        {id: "late-start", collectionDates: ["2026-12-09", "2026-12-10"]},
+        {id: "never", collectionDates: []},
+        {id: "outside", collectionDates: ["2026-11-20"]},
+    ];
+    const groups = groupHousesByScanGap(details, "2026-12-01", "2026-12-10");
+    const ids = (list) => list.map((item) => item.id);
+    assert.deepEqual(ids(groups.regular), ["daily"]);
+    assert.deepEqual(ids(groups.intermediate), ["weekly"]);
+    assert.deepEqual(ids(groups.long), ["early-only", "late-start"]);
+    assert.deepEqual(ids(groups.notScanned), ["never", "outside"]);
+    assert.equal(groups.long[0].longestGapDays, 8);
+});
 
 test("employee activity dots require house data and GPS points on the selected date", () => {
     const beats = [

@@ -202,9 +202,11 @@ function convexHull(points) {
  * options.existingFencePolygons: the Beat's current boundary, as [lat, lon] rings.
  * options.neighborMode: how the candidate meets neighbouring Beat fences.
  *   "trim"    (default) cut the candidate where it overlaps a neighbour; houses there stay out.
- *   "take"    where an overlap holds this Beat's collected houses, cut it out of the neighbour's
- *             fence instead, so those houses move to this Beat; other overlaps are trimmed.
- *             The fences still do not overlap.
+ *   "take"    every collected house within the distance limit goes inside the new fence. Where
+ *             such a house lies in a neighbour's fence, the area around it is cut out of the
+ *             neighbour's fence; overlaps with none of this Beat's houses are trimmed. If a cut
+ *             would leave a hole in the neighbour's fence, the whole overlap is taken; if that
+ *             also fails, both fences keep the area (reported in contestedNeighbors).
  *   "overlap" keep both fences whole, overlapping.
  *   (options.trimToNeighbors: false is accepted as "overlap".)
  * neighboringFences[].houses: optional [{house_id, lat, lon}] of each neighbour, used to report
@@ -351,8 +353,8 @@ export function createEmployeeGeofence(houses, neighboringFences = [], options =
             .map((ring) => [ring]),
     })).filter((fence) => fence.polygons.length);
     const contested = new Map();
-    // reason "mostly": the neighbour's own houses outnumber this Beat's there;
-    // reason "hole": taking it would leave a hole inside the neighbour's fence.
+    // reason "overlap": cutting the area out would leave a hole in the neighbour's fence, so
+    // both fences keep it.
     const markContested = (fence, collectedHouses, neighborHouses, reason) => {
         const entry = contested.get(fence.id) || {
             neighborId: fence.id,
@@ -380,11 +382,10 @@ export function createEmployeeGeofence(houses, neighboringFences = [], options =
         let candidateGeometry = areaGeometries.length > 1
             ? polygonClipping.union(areaGeometries[0], ...areaGeometries.slice(1))
             : areaGeometries[0];
-        // Each overlap with a neighbour's area is decided on its own. In "take" mode only the area
-        // around this Beat's collected houses in that overlap is taken, and only when those houses
-        // outnumber the neighbour's own houses there; everything else (and every overlap in "trim"
-        // mode) is trimmed from the candidate. So a neighbour is never cut where this Beat has no
-        // collected house, or where the houses are mostly the neighbour's.
+        // Each overlap with a neighbour's area is decided on its own. In "take" mode the area around
+        // this Beat's collected houses in that overlap is taken; the rest of the overlap (and every
+        // overlap in "trim" mode) is trimmed from the candidate. So a neighbour is never cut where
+        // this Beat has no collected house.
         const trimParts = [];
         const takeParts = new Map();
         projectedNeighborFences.forEach((fence) => {
@@ -409,36 +410,44 @@ export function createEmployeeGeofence(houses, neighboringFences = [], options =
                         ours.some((own) => Math.hypot(own.x - point.x, own.y - point.y) <= distanceLimit));
                     const region = polygonClipping.intersection([part], [[bufferedHullRing([...ours, ...anchors])]])
                         .filter((item) => hasPolygonArea([item]));
-                    const theirs = fence.ownPoints.filter((point) =>
-                        region.some((item) => insideProjected(point, item))).length;
-                    if (!region.length || theirs > ours.length) {
-                        trimParts.push(part);
-                        markContested(fence, ours.length, theirs, "mostly");
-                        return;
-                    }
-                    if (!takeParts.has(fence.id)) takeParts.set(fence.id, {parts: [], whole: [], ours: 0});
+                    if (!takeParts.has(fence.id)) takeParts.set(fence.id, {parts: [], whole: [], rest: [], ours: 0});
                     const taking = takeParts.get(fence.id);
-                    taking.parts.push(...region);
                     taking.whole.push(part);
                     taking.ours += ours.length;
-                    const rest = polygonClipping.difference([part], ...region.map((item) => [item]))
-                        .filter((item) => hasPolygonArea([item]));
-                    trimParts.push(...rest);
+                    if (!region.length) {
+                        taking.parts.push(part);
+                        return;
+                    }
+                    taking.parts.push(...region);
+                    taking.rest.push(...polygonClipping.difference([part], ...region.map((item) => [item]))
+                        .filter((item) => hasPolygonArea([item])));
                 });
             });
         });
-        // A cut that would leave a hole inside the neighbour's fence is not made; that overlap
-        // is trimmed from the candidate instead and reported.
+        // A fence cannot have a hole. If cutting just the area around this Beat's houses would
+        // leave one, the whole overlap is taken; if that would too, both fences keep the area so
+        // this Beat's houses are still inside the new fence.
         const holeFree = new Map();
+        const withoutHoles = (fence, parts) => {
+            const remaining = polygonClipping.difference(fence.polygons, ...parts.map((item) => [item]));
+            return remaining.some((polygon) => polygon.length > 1) ? null : remaining;
+        };
         takeParts.forEach((taking, fenceId) => {
             const fence = projectedNeighborFences.find((item) => item.id === fenceId);
-            const remaining = polygonClipping.difference(fence.polygons, ...taking.parts.map((item) => [item]));
-            if (remaining.some((polygon) => polygon.length > 1)) {
-                trimParts.push(...taking.whole);
-                markContested(fence, taking.ours, 0, "hole");
-            } else {
-                holeFree.set(fenceId, remaining);
+            const tight = withoutHoles(fence, taking.parts);
+            if (tight) {
+                trimParts.push(...taking.rest);
+                holeFree.set(fenceId, tight);
+                return;
             }
+            const whole = withoutHoles(fence, taking.whole);
+            if (whole) {
+                holeFree.set(fenceId, whole);
+                return;
+            }
+            const theirs = fence.ownPoints.filter((point) =>
+                taking.whole.some((item) => insideProjected(point, item))).length;
+            markContested(fence, taking.ours, theirs, "overlap");
         });
         if (trimParts.length) {
             candidateGeometry = polygonClipping.difference(candidateGeometry, ...trimParts);
@@ -519,8 +528,7 @@ export function createEmployeeGeofence(houses, neighboringFences = [], options =
             ? []
             : neighborUpdates.map(({id, name, polygons: rings}) => ({id, name, polygons: rings})),
         takenHouses,
-        // Overlaps not taken: the neighbour's own houses outnumber this Beat's there, or taking
-        // them would leave a hole in the neighbour's fence.
+        // Overlaps both fences keep, because cutting them out would leave a hole in the neighbour.
         contestedNeighbors: geometryError ? [] : [...contested.values()],
         builtAreaCount: builtPolygons.length,
         keptAreaCount: keptAreas.length,

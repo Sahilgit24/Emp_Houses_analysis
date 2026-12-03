@@ -609,6 +609,45 @@ export function getCoverageTrend(previousCoverage, currentCoverage, totalHouses)
     };
 }
 
+export const REGULAR_MAX_GAP_DAYS = 2;
+export const INTERMEDIATE_MAX_GAP_DAYS = 7;
+
+/**
+ * Groups houses by the longest gap between their scans in the period from startDate to endDate.
+ * The days before the first scan and after the last scan count as gaps too, so a house scanned
+ * only early in the period is not "regular".
+ *   regular: longest gap <= 2 days (daily or every other day; a weekly day off still counts)
+ *   intermediate: 3 to 7 days
+ *   long: more than 7 days
+ *   notScanned: no scan in the period
+ */
+export function groupHousesByScanGap(
+    details = [],
+    startDate,
+    endDate,
+    {regularMaxGapDays = REGULAR_MAX_GAP_DAYS, intermediateMaxGapDays = INTERMEDIATE_MAX_GAP_DAYS} = {},
+) {
+    const groups = {regular: [], intermediate: [], long: [], notScanned: []};
+    details.forEach((detail) => {
+        const dates = (detail.collectionDates || [])
+            .filter((date) => (!startDate || date >= startDate) && (!endDate || date <= endDate))
+            .sort();
+        if (!dates.length) {
+            groups.notScanned.push(detail);
+            return;
+        }
+        let longestGap = Math.max(daysSince(startDate, dates[0]) ?? 0, daysSince(dates.at(-1), endDate) ?? 0);
+        for (let index = 1; index < dates.length; index += 1) {
+            longestGap = Math.max(longestGap, daysSince(dates[index - 1], dates[index]) ?? 0);
+        }
+        const item = {...detail, longestGapDays: longestGap};
+        if (longestGap <= regularMaxGapDays) groups.regular.push(item);
+        else if (longestGap <= intermediateMaxGapDays) groups.intermediate.push(item);
+        else groups.long.push(item);
+    });
+    return groups;
+}
+
 export function summarizeCollectionPatterns(coverage) {
     const details = coverage.details || [];
     const activityByMonth = new Map();

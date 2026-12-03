@@ -38,16 +38,16 @@ function employeeOptionKey(employee) {
     return `${encodeURIComponent(employee.ulbId)}:${encodeURIComponent(employee.id)}`;
 }
 
-export function RingCoverage({percent, collected, total}) {
+export function RingCoverage({percent, collected, total, caption = "covered", compact = false, gradientId = "coverage-ring-gradient"}) {
     const radius = 43;
     const circumference = 2 * Math.PI * radius;
     const value = Math.max(0, Math.min(100, percent || 0));
     return (
         <div className="flex flex-col items-center gap-3">
-            <svg viewBox="0 0 120 120" className="h-48 w-48" role="img"
+            <svg viewBox="0 0 120 120" className={compact ? "h-36 w-36" : "h-48 w-48"} role="img"
                 aria-label={percent == null ? "Collection coverage unavailable" : `${percent.toFixed(1)} percent collection coverage`}>
                 <defs>
-                    <linearGradient id="coverage-ring-gradient" x1="0" y1="0" x2="1" y2="1">
+                    <linearGradient id={gradientId} x1="0" y1="0" x2="1" y2="1">
                         <stop offset="0%" stopColor="#34d399"/>
                         <stop offset="100%" stopColor="#059669"/>
                     </linearGradient>
@@ -59,7 +59,7 @@ export function RingCoverage({percent, collected, total}) {
                     cy="60"
                     r={radius}
                     fill="none"
-                    stroke="url(#coverage-ring-gradient)"
+                    stroke={`url(#${gradientId})`}
                     strokeWidth="12"
                     strokeLinecap="round"
                     strokeDasharray={`${circumference * value / 100} ${circumference}`}
@@ -69,11 +69,28 @@ export function RingCoverage({percent, collected, total}) {
                     {percent == null ? "—" : `${percent.toFixed(1)}%`}
                 </text>
                 <text x="60" y="74" textAnchor="middle" className="fill-slate-500 text-[9px]">
-                    covered
+                    {caption}
                 </text>
             </svg>
             <p className="text-center text-sm text-slate-600">
                 {collected.toLocaleString(undefined, {maximumFractionDigits: 1})} of {total.toLocaleString()} houses collected
+            </p>
+        </div>
+    );
+}
+
+// "Verified by GPS: 1,234 of 3,013 (41%)" under a coverage ring.
+function VerifiedLine({verified, collected, verifiedPercent, unverifiedBulk, distanceMeters, atLeastOnce = false}) {
+    const format = (value) => Number(value || 0).toLocaleString(undefined, {maximumFractionDigits: 1});
+    if (!collected) return <p className="text-center text-xs text-slate-500">No houses collected.</p>;
+    return (
+        <div className="text-center text-xs">
+            <p className={verifiedPercent >= 50 ? "font-semibold text-emerald-700" : "font-semibold text-amber-700"}>
+                Verified by GPS{atLeastOnce ? " at least once" : ""}: {format(verified)} of {format(collected)} ({verifiedPercent == null ? "–" : `${verifiedPercent.toFixed(1)}%`})
+            </p>
+            <p className="mt-0.5 text-slate-500">
+                Employee&apos;s GPS within {distanceMeters} m of the house that day
+                {unverifiedBulk ? ` · ${format(unverifiedBulk)} unverified houses were bulk-marked` : ""}
             </p>
         </div>
     );
@@ -89,8 +106,8 @@ function CollectionPattern({
 }) {
     const [selectedCategory, setSelectedCategory] = useState(null);
     const categoryDescriptions = {
-        inside: "The latest recorded scan through this date matches the employee assigned to this house's Beat.",
-        outside: "The latest recorded scan through this date is attributed to an employee assigned to another Beat.",
+        inside: "The latest scanner's own Beat: the house lies inside that employee's fence or within 100 m of it (Rebuild Beat Geofence brings it inside).",
+        outside: "The house lies more than 100 m outside the fence of the employee who scanned it last, whichever Beat lists it.",
         other: "The latest recorded scan is attributed to another or unidentified scanner, or cannot be verified against an assigned Beat.",
         never: "No scan appears in the collection history returned by the loaded reports through this date. This does not prove the house was never scanned.",
     };
@@ -111,7 +128,7 @@ function CollectionPattern({
                         <p className="mt-1 text-sm text-slate-500">
                             {viewMode === "average"
                                 ? `Average daily share by latest collection status over ${selectedRangeLabel}.`
-                                : `Share of houses by their latest recorded collection status through ${selectedDate || "the latest available date"}.`}
+                                : `Share of houses by their latest recorded collection status in the last ${summary.recent?.days ?? 30} days (${summary.recent?.fromDate || ""} to ${selectedDate || "the latest available date"}). Each house is counted once.`}
                         </p>
                     </div>
                     <p className="rounded-full bg-slate-100 px-3 py-1 text-xs font-semibold tabular-nums text-slate-700">
@@ -478,7 +495,9 @@ export default function ExecutiveOverview({
                             label="Houses in scope"
                             icon={Home}
                             value={summary.totalHouses}
-                            detail={summary.ulbName}
+                            detail={summary.sharedHouses
+                                ? `${summary.ulbName} · ${summary.sharedHouses.toLocaleString()} houses are listed in more than one Beat and counted once`
+                                : summary.ulbName}
                             tone="text-slate-900"
                         />
                     </div>
@@ -488,19 +507,42 @@ export default function ExecutiveOverview({
                     <article aria-labelledby="live-coverage-heading" className="rounded-xl border border-slate-200 bg-white p-4 shadow-sm sm:p-5">
                         <h2 id="live-coverage-heading" className="section-heading font-semibold text-slate-900">
                             <SectionIcon icon={Target} tone="emerald"/>
-                            {viewMode === "average" ? "Average Coverage" : "Coverage"}
+                            Coverage
                         </h2>
                         <p className="mt-1 text-sm text-slate-500">
-                            {viewMode === "average"
-                                ? `Daily average across ${summary.averageDays} calendar days.`
-                                : `Houses with a recorded collection by ${selectedDate || "the latest available date"}.`}
+                            Share of the {Math.round(summary.totalHouses).toLocaleString()} houses collected. Each house is counted once, even when it is listed in more than one Beat.
                         </p>
-                        <div className="mt-3">
-                            <RingCoverage
-                                percent={summary.coveragePercent}
-                                collected={summary.collectedHouses}
-                                total={summary.totalHouses}
-                            />
+                        <div className="mt-3 grid gap-4 sm:grid-cols-2">
+                            <div className="flex flex-col items-center gap-2">
+                                <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                                    {viewMode === "average"
+                                        ? `Average per day · ${summary.averageDays} days`
+                                        : `Today · ${selectedDate || "latest date"}`}
+                                </p>
+                                <RingCoverage
+                                    compact
+                                    caption={viewMode === "average" ? "per day" : "today"}
+                                    gradientId="coverage-ring-today"
+                                    percent={summary.today?.percent}
+                                    collected={summary.today?.collected || 0}
+                                    total={summary.totalHouses}
+                                />
+                                <VerifiedLine {...summary.today} distanceMeters={summary.verifyDistanceMeters}/>
+                            </div>
+                            <div className="flex flex-col items-center gap-2">
+                                <p className="text-xs font-semibold uppercase tracking-wide text-slate-600">
+                                    Last {summary.recent?.days ?? 30} days · {summary.recent?.fromDate} to {summary.recent?.toDate}
+                                </p>
+                                <RingCoverage
+                                    compact
+                                    caption="30 days"
+                                    gradientId="coverage-ring-recent"
+                                    percent={summary.recent?.percent}
+                                    collected={summary.recent?.collected || 0}
+                                    total={summary.totalHouses}
+                                />
+                                <VerifiedLine {...summary.recent} atLeastOnce distanceMeters={summary.verifyDistanceMeters}/>
+                            </div>
                         </div>
                     </article>
 
@@ -515,7 +557,7 @@ export default function ExecutiveOverview({
                 </section>
 
                 <p className="text-xs text-slate-500">
-                    Coverage treats any recorded collection as collected. Collection pattern classifies each house by its latest recorded scan: employee&apos;s own Beat, another assigned Beat, another or unidentified scanner, or no scan. Employee names come from the selected ULB&apos;s employee API list.
+                    Coverage counts a house as collected when the API records a scan for it. &quot;Verified by GPS&quot; means the scanning employee&apos;s own GPS came within {summary.verifyDistanceMeters} m of the house on the scan date; the API&apos;s scan times are often batch times, so time is not used. Bulk-marked means 20 or more houses share one scan timestamp. Collection pattern classifies each house by its latest recorded scan and where the house lies relative to that scanner&apos;s Beat fence: inside or within 100 m is the own Beat, further away is outside; houses without coordinates use the Beat house lists. Employee names come from the selected ULB&apos;s employee API list.
                 </p>
             </div>
             <Dialog

@@ -275,6 +275,23 @@ test("take mode moves collected houses from a neighbour and shrinks the neighbou
     assert.deepEqual(taken.takenHouses[0].neighborHouseIds, ["neighbor-near"]);
 });
 
+test("take mode brings a nearby house inside even where the neighbour has more of its own houses", () => {
+    const neighborHouses = Array.from({length: 12}, (_, index) => ({
+        house_id: `N${index}`, lat: 21.1501 + (index % 4) * 0.0002, lon: 79.0917 + Math.floor(index / 4) * 0.0001,
+    }));
+    const neighbor = [{
+        id: "neighbor",
+        name: "Neighbor Beat",
+        polygons: [[[21.149, 79.0915], [21.152, 79.0915], [21.152, 79.095], [21.149, 79.095]]],
+        houses: neighborHouses,
+    }];
+    const houses = [...houseGrid("H", 21.15, 79.09), {house_id: "near", lat: 21.1505, lon: 79.092}];
+    const taken = createEmployeeGeofence(houses, neighbor, {neighborMode: "take", distanceLimitMeters: 300});
+    assert.equal(taken.geometryError, "");
+    assert.deepEqual(taken.outsideHouseIds, []);
+    assert.deepEqual(taken.takenHouses[0].collectedHouseIds, ["near"]);
+});
+
 test("take mode refuses to swallow a neighbour's whole fence", () => {
     const neighbor = [{
         id: "tiny",

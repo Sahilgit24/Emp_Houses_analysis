@@ -21,13 +21,107 @@ To use the prepared local server instead of the public default, set `$env:OSRM_B
 
 ## Weight Collection APIs
 
-The shared Filters bar loads the ULB list from `Get/AllULBListForWeightCollection`. After one ULB is selected, the app requests `Get/GetActiveBeatUsers` with the selected `AppId`, then requests `Get/BeatWiseHouseScanningCompleteReport` for every user in `AllUsers`, using both `AppId` and `userId` request headers. Report requests run with bounded concurrency. The filter bar shows loading progress, and individual failed reports are listed with an option to retry by refreshing the data. A failed report does not remove that employee from the employee list.
+The shared Filters bar loads the ULB list from `Get/AllULBListForWeightCollection`. After one ULB is selected, the app requests `Get/GetActiveBeatUsers` with the selected `AppId`, then loads every Beat employee's report in two steps, using both `AppId` and `userId` request headers. First the today-only `Get/BeatWiseHouseScanningLiveReport` (small, 8 requests at a time), so the live date is usable within seconds; then the 30-day `Get/BeatWiseHouseScanningCompleteReport` in the background (6 at a time), which adds past dates, history and alerts. An employee whose 30-day report fails keeps today's report, and the filter bar says so. The filter bar shows loading progress, and individual failed reports are listed with an option to retry by refreshing the data. A failed report does not remove that employee from the employee list.
 
-Selecting **All ULBs** reads a live-date snapshot from the backend (`/live/all-ulbs/*`) instead of downloading every employee report in the browser. The backend loader (`Route_optimisation_backend/live_all_ulb.py`) downloads reports from the today-only live report API `BeatWiseHouseScanningLiveReport` (same `AppId` / `userId` headers and response format as `BeatWiseHouseScanningCompleteReport`, but only today's data), keeps only today's data (IST), and stores a compact snapshot in `data/live_all_ulb.sqlite3`. It is on by default and starts with the server; set `LIVE_ALL_ULB_ENABLED=0` to switch it off. The live API address defaults to `https://weight.ictsbm.com/api/Get/BeatWiseHouseScanningLiveReport`; set `LIVE_ALL_ULB_REPORT_URL` when it moves to a server. By default it runs a **status-only** check (`LIVE_ALL_ULB_MODE=status`): a ULB is marked Active as soon as one employee has GPS points and house records today, and its remaining employees are skipped; a ULB is Inactive only after every Beat employee is checked. Coverage and the collection pattern are not computed in this mode; set `LIVE_ALL_ULB_MODE=full` to download every report for them (much slower). The status line shows the refresh timing (start, elapsed, speed, time left, and the last full refresh's duration). It downloads only employees listed in `AllBeats` (others have no house records), checks every ULB's likely-active employees first so ULB status appears early, refreshes every 5 minutes (`LIVE_ALL_ULB_REFRESH_MINUTES`), uses 24 parallel report requests (`LIVE_ALL_ULB_REPORT_WORKERS`), and keeps serving the previous snapshot while a new one is built. If the live API cannot be reached, the refresh stops after the first failures, the previous snapshot stays on screen, and the error is shown; it is retried after 10 minutes (`LIVE_ALL_ULB_RETRY_MINUTES`) or when **Refresh live data** is pressed. Executive Overview shows today's employee activity, ULB status, coverage, and collection pattern (inside / outside / other / not scanned today, using scans made today only). House and employee lists open from the server page by page; "Not scanned today" is listed per Beat. **Refresh live data** asks the server to start a new refresh. Historical dates, ranges, and the other tabs are unavailable in this mode. For a selected ULB, the date dropdown, calendar, and date range remain shared across tabs. An applied date range drives Overview's daily average, limits Employee Analysis and Employee Alerts to the range, and displays the route map for the range's end date.
+Selecting **All ULBs** reads a live-date snapshot from the backend (`/live/all-ulbs/*`) instead of downloading every employee report in the browser. The backend loader (`Route_optimisation_backend/live_all_ulb.py`) downloads reports from the today-only live report API `BeatWiseHouseScanningLiveReport` (same `AppId` / `userId` headers and response format as `BeatWiseHouseScanningCompleteReport`, but only today's data), keeps only today's data (IST), and stores a compact snapshot in `data/live_all_ulb.sqlite3`. It is on by default and starts with the server; set `LIVE_ALL_ULB_ENABLED=0` to switch it off. The live API address defaults to `https://weight.ictsbm.com/api/Get/BeatWiseHouseScanningLiveReport`; set `LIVE_ALL_ULB_REPORT_URL` when it moves to a server. By default it runs a **status-only** check (`LIVE_ALL_ULB_MODE=status`): a ULB is marked Active as soon as one employee has GPS points and house records today, and its remaining employees are skipped; a ULB is Inactive only after every Beat employee is checked. Coverage and the collection pattern are not computed in this mode; set `LIVE_ALL_ULB_MODE=full` to download every report for them (much slower). The status line shows the refresh timing (start, elapsed, speed, time left, and the last full refresh's duration). It downloads only employees listed in `AllBeats` (others have no house records), checks every ULB's likely-active employees first so ULB status appears early, refreshes every 5 minutes (`LIVE_ALL_ULB_REFRESH_MINUTES`), uses 8 parallel report requests (`LIVE_ALL_ULB_REPORT_WORKERS`; kept low because the same API server also answers the single-ULB page), and keeps serving the previous snapshot while a new one is built. If the live API cannot be reached, the refresh stops after the first failures, the previous snapshot stays on screen, and the error is shown; it is retried after 10 minutes (`LIVE_ALL_ULB_RETRY_MINUTES`) or when **Refresh live data** is pressed. Executive Overview shows today's employee activity, ULB status, coverage, and collection pattern (inside / outside / other / not scanned today, using scans made today only). House and employee lists open from the server page by page; "Not scanned today" is listed per Beat. **Refresh live data** asks the server to start a new refresh. Historical dates, ranges, and the other tabs are unavailable in this mode. For a selected ULB, the date dropdown, calendar, and date range remain shared across tabs. An applied date range drives Overview's daily average, limits Employee Analysis and Employee Alerts to the range, and displays the route map for the range's end date.
 
 The app normalizes each report's `BeatWiseReport` and `RouteDetails` into the data shared by the tabs. Employee house counts and collection history use `BeatWiseReport` house fields, including `ScanningDates` and `ScanningDate`; `RouteDetails.Collectionlist` is not used for employee house counts or history. For route planning and GPS-based daily attendance, the corresponding `RouteDetails` should include a geofence, house coordinates, and dated routes with GPS points in `emproute`.
 
 For one selected ULB, the **Live date** option follows the latest available report date; choosing a historical date applies it in the tabs that support date filtering. In All-ULB mode, live date means the current date in `Asia/Kolkata` and no historical dates are available. An employee is active for a date when their report has GPS route points for that date and house records. Employee Analysis uses the selected date as the end of its existing rolling reporting window, while Route Optimization shows that day's route. “Collected by assigned employee,” “collected by other employee,” and “remaining / no collection recorded” are kept distinct. Missing scan records do not prove a house was missed. Employee house history uses valid `ScanningDates` and `ScanningDate` values from `BeatWiseReport`.
+
+## Planned: automatic refresh of the live date (not built yet)
+
+Today a selected ULB's data is downloaded once and only changes when someone clicks **Refresh data**, so the live date goes stale. This is the agreed design for refreshing it automatically.
+
+### What the user sees
+
+- Next to the refresh buttons: `Live · updated 40 s ago · next in 1:20`, with a **Pause** switch. The pause choice is remembered per browser (`localStorage`, wrapped in try/catch).
+- Numbers, map and lists update in place: no blank screen, and the selected employee, tab and map position stay as they are.
+- **Refresh data** keeps doing a full reload, as it does now.
+- If refreshing fails: a small amber note ("Live refresh failed at 10:42, retrying in 4 min"), while the last good data stays on screen.
+
+### When it runs
+
+| Rule | Detail |
+|---|---|
+| Interval | Every **2 min** for ULBs with up to 100 Beat employees, every **5 min** above that |
+| Only on the live date | Runs only while **Live date** is selected and no date range is applied. A past date or a range pauses it |
+| Tab hidden | Pauses while the browser tab is hidden (`document.visibilityState`); refreshes at once when it becomes visible again |
+| No overlap | Never starts a round while the previous one (or the first full load) is still running |
+| Failures | Waits longer after each failed round: 2, 4, 8, then at most 10 min. Resets after a success |
+| Midnight | If the IST date (`getTodayInTimeZone("Asia/Kolkata")`) is newer than the loaded live date, do one full reload instead, so the live date moves to the new day |
+| History | Reload the 30-day reports quietly once an hour, to pick up late uploads for earlier days |
+
+### What each round does
+
+1. Fetch every Beat employee's **live report** (`fetchEmployeeReports(..., {live: true})`, 8 at a time), **bypassing** the 5-minute response cache. Add a `cache: false` option to `getJsonWithTime` in `src/data/weightCollectionApi.js` for this.
+2. For each employee, **swap today's data into the 30-day data already loaded**. Don't download the 30-day report again. If an employee's live report fails, keep their current data.
+3. Rebuild the combined data (`combineNormalizedBeatData`) and update `beatData`, `loadedSources` and `dataFetchedAt` in `src/hooks/useWeightCollectionData.js`.
+
+**Merge rules**: write these as a new pure function `mergeLiveIntoHistory(historyBeat, liveBeat, today)` in `src/data/liveMerge.js`, with tests.
+
+- **Houses** (matched by House ID):
+  - Remove the house's events dated today, then add the live report's events for today.
+  - If the live report shows the house scanned today, update its scanner fields (`scanned`, `scannerUserId`, `scannerName`) and `collectionStatus`.
+  - Recompute `house.history` (export `summarizeHistory` from `src/data/beatApiData.js`).
+  - Add houses that only appear in the live report. Keep houses missing from it, with today's events removed.
+- **Routes**: replace the route(s) dated today with the live report's route(s). Keep all other days.
+- **Beat fields**: set `toDate` to today. Keep `fromDate`, the fence and the house list from the 30-day report.
+- The live report has the same house list and format as the 30-day report. On 27 Nov and 30 Nov 2026 both reports gave identical counts for that day, e.g. 357 houses for Rahul (39) on 27 Nov.
+
+### Code changes
+
+| File | Change |
+|---|---|
+| `src/data/weightCollectionApi.js` | `cache: false` option that skips the response cache |
+| `src/data/liveMerge.js` (new) | `mergeLiveIntoHistory`, plus `nextRefreshDelay({beatEmployeeCount, failures})` returning the interval in ms |
+| `src/data/beatApiData.js` | export `summarizeHistory` |
+| `src/hooks/useWeightCollectionData.js` | auto-refresh state (`enabled`, `paused`, `lastRunAt`, `nextRunAt`, `failures`, `error`), a timer effect following the rules above, a visibility listener, the midnight check, and the hourly history reload. Clear the timer when the ULB changes or the page closes, and abort in-flight requests with the existing `AbortController` |
+| `src/Component/layout/FilterBar.jsx` | extend `DataFreshness` with "next in", the Pause switch and the failure note |
+| `tests/liveMerge.test.js` (new) | today's events replaced and older days kept, today's route replaced, new house added, a failed employee kept unchanged, delays for size and failures |
+
+About one day of work, including tests.
+
+### After hosting
+
+The same logic moves to the backend: one worker polls the live reports per ULB (as `live_all_ulb.py` already does for All ULBs), keeps the merged result in memory, and browsers poll our backend every 30–60 s instead of the ictsbm API. The API load then stays the same however many people are watching. `mergeLiveIntoHistory` is the part that carries over unchanged in logic.
+
+### Limits
+
+- The page only shows what the field app has uploaded. Most scans arrive as bulk batches (hundreds of houses with one timestamp), so counts jump in steps (e.g. +375) rather than rising house by house.
+- The API has no "not modified" support (no ETag or Last-Modified), so each round downloads every live report in full: about 0.8 MB for Armori's 10 Beat employees, and roughly 60 MB for a ULB with 200.
+
+## Known issues and fixes to do (as of 2026-12-03)
+
+Found while reviewing the app. None of these is fixed yet.
+
+### Bugs and gaps in the app
+
+1. **A kept fence is temporary and only the Route tab sees it.** "Keep new fence" stores the fence in the Beat/Route Enhancement tab's memory (`geofenceOverrides` in `src/Component/Map/BeatHouseRoutePlanner.jsx`). Employee Analysis, Employee Alert and Executive Overview still use the API fence, and a page reload loses it.
+   *Fix:* save kept fences on the backend (a table keyed by ULB + Beat ID, with who saved it and when), load them with the reports, and let every tab use the saved fence when there is one.
+2. **The All-ULB overview still uses the house lists, not the 100 m location rule.** The single-ULB tabs judge "collected in own Beat" by where the house lies (inside the fence or within 100 m). The All-ULB table is calculated in `Route_optimisation_backend/live_all_ulb.py` from the Beat house lists only, so its inside/outside numbers can differ from the single-ULB view.
+   *Fix:* port `classifyByFence` / `distanceToFenceMeters` (`src/data/beatLocation.js`) to Python and use it in `live_all_ulb.py` for the collection pattern.
+3. **A date range picked during loading is reset.** When a single ULB loads, today's live data shows first and the 30-day history loads after it. When the history arrives, the date range resets to the full 30 days (`setRangeFromDate("")` / `setRangeToDate("")` in `src/hooks/useWeightCollectionData.js`), so a range picked in those seconds is lost.
+   *Fix:* only reset the range if the user has not changed it since the load started.
+4. **Rebuilding a fence can take a large part of a neighbour's area.** With the 100 m rule, every house the employee collected within 100 m goes inside his new fence, and the neighbour's fence is cut back. Where two Beats' houses are mixed on the same streets, the cut area also holds many of the neighbour's own houses (Armori: Ejaj's rebuild takes 107 of his collected houses from Nikesh's fence, and 377 other houses on Nikesh's list are in the same area). The preview lists these before "Keep new fence".
+   *Fix (if needed):* a per-Beat choice to keep the neighbour's area, or a smaller distance limit for that Beat. The real fix is clean house lists from the API (see below).
+5. **Nothing refreshes on its own.** See "Planned: automatic refresh of the live date" above.
+
+### Before hosting (security)
+
+6. The Flask backend runs with `debug=True`; turn it off in production.
+7. There is no login: anyone who can open the page sees all ULBs and employees. Add authentication.
+8. `/import` and `/refresh` on the backend are open to anyone; protect them (login or an admin key).
+9. CORS allows every origin (`*`); limit it to our own domain.
+10. The browser calls the ictsbm API directly, which exposes the API address and headers to every visitor. Route those calls through our backend.
+
+### To ask the API team
+
+11. **Scanner per scan:** the reports give one `ScannerUserId` per house (the latest scanner) and apply it to every date, so who collected on older dates is not exact.
+12. **GPS per scan:** the house scan has no GPS point of its own; we can only compare the employee's GPS track to the house location.
+13. **Device time:** about 99% of scans are uploaded in bulk batches (hundreds of houses with the same timestamp), so the scan time is the upload time, not the collection time. Ask for the device time of each scan.
+14. **Duplicate listings:** the same House ID is listed in more than one Beat (Armori: 584 of 8,965 houses). Ask the API team to keep each house in one Beat.
+15. **Bulk marking:** some employees mark the same large batch every day (for example about 939 houses at one time). Ask whether the field app allows marking houses without visiting them.
 
 ## Beat House Route Planner
 

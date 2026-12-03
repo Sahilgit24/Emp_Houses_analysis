@@ -7,6 +7,8 @@ import {
     fetchEmployeeReports,
     fetchEmployeesForUlb,
     fetchUlbDirectory,
+    HISTORY_REPORT_CONCURRENCY,
+    LIVE_REPORT_CONCURRENCY,
 } from "../data/weightCollectionApi.js";
 
 export const LIVE_DATE = "live";
@@ -48,6 +50,11 @@ export function useWeightCollectionData() {
     // and when the current refresh started.
     const [dataFetchedAt, setDataFetchedAt] = useState("");
     const [dataRefreshStartedAt, setDataRefreshStartedAt] = useState("");
+    // Today's live reports are shown first; the 30-day reports (past dates and history) load
+    // after them in the background.
+    const [historyLoading, setHistoryLoading] = useState(false);
+    const [historyProgress, setHistoryProgress] = useState({completed: 0, total: 0});
+    const [historyErrorCount, setHistoryErrorCount] = useState(0);
 
     useEffect(() => {
         const controller = new AbortController();
@@ -90,6 +97,9 @@ export function useWeightCollectionData() {
             setDateSelection(LIVE_DATE);
             setDataFetchedAt("");
             setDataRefreshStartedAt("");
+            setHistoryLoading(false);
+            setHistoryProgress({completed: 0, total: 0});
+            setHistoryErrorCount(0);
             return undefined;
         }
 
@@ -110,6 +120,9 @@ export function useWeightCollectionData() {
             setReportLoading(false);
             setDataFetchedAt("");
             setDataRefreshStartedAt(new Date().toISOString());
+            setHistoryLoading(false);
+            setHistoryProgress({completed: 0, total: 0});
+            setHistoryErrorCount(0);
             try {
                 // All ULBs: the live summary effect below reads the backend snapshot.
                 if (selectedUlbId === ALL_ULBS) return;
@@ -129,29 +142,76 @@ export function useWeightCollectionData() {
                     return;
                 }
 
+                const showReports = (reports, errors) => {
+                    const sources = reports.map(({employee, data}) => {
+                        const fileName = `${employee.name} (${employee.id})`;
+                        return {
+                            fileName,
+                            employeeId: String(employee.id),
+                            ulbId: selectedUlbId,
+                            data: {...data, sourceName: fileName},
+                        };
+                    });
+                    setLoadedSources(sources);
+                    setBeatData(sources.length
+                        ? combineNormalizedBeatData(sources.map((source) => source.data))
+                        : null);
+                    setReportErrors(errors);
+                    const fetchTimes = reports.map(({data}) => data.fetchedAt).filter(Boolean).sort();
+                    setDataFetchedAt(fetchTimes[0] || new Date().toISOString());
+                };
+
+                // Step 1: today's live reports. They are small (about 0.1-0.4 MB, under a second
+                // each), so the live date is usable within seconds.
                 setReportLoading(true);
-                const {reports, errors} = await fetchEmployeeReports(selectedUlbId, reportEmployees, {
+                const live = await fetchEmployeeReports(selectedUlbId, reportEmployees, {
                     signal: controller.signal,
                     onProgress: setReportProgress,
+                    concurrency: LIVE_REPORT_CONCURRENCY,
+                    live: true,
                 });
                 if (controller.signal.aborted) return;
-                const sources = reports.map(({employee, data}) => {
-                    const fileName = `${employee.name} (${employee.id})`;
-                    return {
-                        fileName,
-                        employeeId: String(employee.id),
-                        ulbId: selectedUlbId,
-                        data: {...data, sourceName: fileName},
-                    };
+                const liveShown = live.reports.length > 0;
+                if (liveShown) {
+                    showReports(live.reports, live.errors);
+                    setReportLoading(false);
+                    setHistoryLoading(true);
+                    setHistoryProgress({completed: 0, total: reportEmployees.length});
+                } else {
+                    setReportProgress({completed: 0, total: reportEmployees.length});
+                }
+
+                // Step 2: the 30-day reports (1-6 MB each), which add past dates, collection
+                // history and alerts. An employee whose 30-day report fails keeps today's report.
+                const month = await fetchEmployeeReports(selectedUlbId, reportEmployees, {
+                    signal: controller.signal,
+                    onProgress: liveShown ? setHistoryProgress : setReportProgress,
+                    concurrency: HISTORY_REPORT_CONCURRENCY,
                 });
-                const combinedData = sources.length
-                    ? combineNormalizedBeatData(sources.map((source) => source.data))
-                    : null;
-                setLoadedSources(sources);
-                setBeatData(combinedData);
-                setReportErrors(errors);
-                const fetchTimes = reports.map(({data}) => data.fetchedAt).filter(Boolean).sort();
-                setDataFetchedAt(fetchTimes[0] || new Date().toISOString());
+                if (controller.signal.aborted) return;
+                const monthById = new Map(month.reports.map((report) => [String(report.employee.id), report]));
+                const liveById = new Map(live.reports.map((report) => [String(report.employee.id), report]));
+                const reports = [];
+                const errors = [];
+                let historyMissing = 0;
+                reportEmployees.forEach((employee) => {
+                    const id = String(employee.id);
+                    if (monthById.has(id)) {
+                        reports.push(monthById.get(id));
+                    } else if (liveById.has(id)) {
+                        reports.push(liveById.get(id));
+                        historyMissing += 1;
+                    } else {
+                        errors.push(month.errors.find((error) => String(error.employee.id) === id)
+                            || live.errors.find((error) => String(error.employee.id) === id)
+                            || {employee, message: "The employee report could not be loaded."});
+                    }
+                });
+                showReports(reports, errors);
+                setHistoryErrorCount(historyMissing);
+                // Let the date-range fields reset to the full 30-day span now that it is known.
+                setRangeFromDate("");
+                setRangeToDate("");
             } catch (error) {
                 if (controller.signal.aborted) return;
                 setDataLoadError(error instanceof Error
@@ -161,6 +221,7 @@ export function useWeightCollectionData() {
                 if (!controller.signal.aborted) {
                     setEmployeeListLoading(false);
                     setReportLoading(false);
+                    setHistoryLoading(false);
                 }
             }
         };
@@ -300,6 +361,9 @@ export function useWeightCollectionData() {
     };
 
     return {
+        historyLoading,
+        historyProgress,
+        historyErrorCount,
         dataFetchedAt,
         dataRefreshStartedAt,
         beatData,

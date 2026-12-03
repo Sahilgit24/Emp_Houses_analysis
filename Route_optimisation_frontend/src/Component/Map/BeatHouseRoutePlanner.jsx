@@ -30,6 +30,7 @@ import {
     OUTLIER_DISTANCE_METERS,
 } from "@/data/employeeGeofence.js";
 import {isInsidePolygon} from "@/data/routeBeatData.js";
+import {collectEmployeeHouseZones} from "@/data/beatLocation.js";
 import {fetchEmployeeReport} from "@/data/weightCollectionApi.js";
 
 const startIcon = L.icon({
@@ -965,9 +966,10 @@ export default function BeatHouseRoutePlanner({
     // Rebuild settings: how far (m) a collected house may be from the existing Beat, and whether
     // the new fence is trimmed where it overlaps a neighbouring Beat's fence.
     const [distanceLimitInput, setDistanceLimitInput] = useState(String(OUTLIER_DISTANCE_METERS));
-    // "take": nearby houses inside a neighbour's fence move to this Beat and the neighbour's
-    // fence is resized around the new one; "trim": they stay out. Fences never overlap.
-    const [neighborMode, setNeighborMode] = useState("take");
+    // Same rule as the rest of the app: every collected house inside the Beat or within the
+    // distance limit of its boundary goes inside the new fence; a neighbour's fence is reduced
+    // where such a house lies in it.
+    const neighborMode = "take";
     const distanceLimitMeters = clampDistanceLimit(distanceLimitInput);
 
     const beatFiles = useMemo(() => beatData?.beats || [], [beatData]);
@@ -1149,32 +1151,41 @@ export default function BeatHouseRoutePlanner({
         [beat?.id, beatFiles, geofenceOverrides],
     );
     const fenceSourceReady = fenceSource?.beatId === beat?.id && fenceSource?.status === "ready";
-    const fenceHouses = useMemo(
-        () => fenceSourceReady ? fenceSource.houses : historicallyCollectedHouses,
-        [fenceSource, fenceSourceReady, historicallyCollectedHouses],
-    );
-    // Houses of the selected Beat whose House ID is also in another Beat's list in this ULB.
-    const sharedHouseListings = useMemo(() => {
-        if (!beat) return [];
-        const listings = findHousesInSeveralBeats(beatFiles);
-        return [...new Set((beat.houses || []).map((house) => String(house.house_id)))]
-            .filter((houseId) => listings.has(houseId))
-            .map((houseId) => ({
-                houseId,
-                others: listings.get(houseId).filter((owner) => owner.beatId !== beat.id).map((owner) => owner.label),
-            }));
-    }, [beat, beatFiles]);
     const existingBeatFence = useMemo(
         () => (beat ? geofenceOverrides[beat.id] || beat.fencePolygons || [] : []),
         [beat, geofenceOverrides],
     );
+    // The distance limit is measured from the Beat's API boundary (as on every other tab), not from a
+    // fence rebuilt earlier in this session, so rebuilding again does not push the fence out further.
+    const apiBeatFence = useMemo(() => {
+        const apiFence = beatFiles.find((item) => item.id === beat?.id)?.fencePolygons;
+        return apiFence?.length ? apiFence : existingBeatFence;
+    }, [beat?.id, beatFiles, existingBeatFence]);
+    // Houses this employee collected just outside his boundary (within the distance limit) that are
+    // listed in another Beat: they belong to his Beat, so the rebuild brings them inside.
+    const nearbyCollectedHouses = useMemo(
+        () => beat && apiBeatFence.length
+            ? collectEmployeeHouseZones(beatFiles, beat.assignedEmployee.id, {
+                fencePolygons: apiBeatFence,
+                limitMeters: distanceLimitMeters,
+            }).near.filter((item) => !item.inOwnList).map((item) => item.house)
+            : [],
+        [apiBeatFence, beat, beatFiles, distanceLimitMeters],
+    );
+    const fenceHouses = useMemo(
+        () => mergeCollectedHouses(
+            fenceSourceReady ? fenceSource.houses : historicallyCollectedHouses,
+            nearbyCollectedHouses,
+        ),
+        [fenceSource, fenceSourceReady, historicallyCollectedHouses, nearbyCollectedHouses],
+    );
     const employeeGeofenceCandidate = useMemo(
         () => createEmployeeGeofence(fenceHouses, neighboringGeofences, {
             distanceLimitMeters,
-            existingFencePolygons: existingBeatFence,
+            existingFencePolygons: apiBeatFence,
             neighborMode,
         }),
-        [distanceLimitMeters, existingBeatFence, fenceHouses, neighborMode, neighboringGeofences],
+        [apiBeatFence, distanceLimitMeters, fenceHouses, neighborMode, neighboringGeofences],
     );
     // An open preview follows the settings, so changing the distance or trimming redraws it.
     React.useEffect(() => {
@@ -1189,14 +1200,6 @@ export default function BeatHouseRoutePlanner({
     const outlierRuleText = (candidate) => candidate.outlierRule === "existingBoundary"
         ? `more than ${candidate.distanceLimitMeters} m outside the existing Beat boundary`
         : `more than ${candidate.distanceLimitMeters} m from every other house with collection history`;
-    const mappedHistoricalHouseCount = employeeGeofenceCandidate.includedHouseIds.length;
-    const coveredHistoricalHouseCount = Math.max(
-        0,
-        mappedHistoricalHouseCount - employeeGeofenceCandidate.outsideHouseIds.length,
-    );
-    const historicalHouseCoveragePercent = mappedHistoricalHouseCount
-        ? Math.round(coveredHistoricalHouseCount / mappedHistoricalHouseCount * 100)
-        : null;
     const selectedRoute = routes.find((route) => route.route_id === selectedRouteId) || null;
     const collectionMappingAvailable = Boolean(beat?.hasHouseIds && day);
     const coveredHouseIds = useMemo(() => getCollectedHouseIds(beat, day), [beat, day]);
@@ -1336,6 +1339,7 @@ export default function BeatHouseRoutePlanner({
         const liveHouses = liveResult.status === "fulfilled" ? collectedFrom(liveResult.value) : [];
         // The loaded page data is added too, so nothing already shown is dropped.
         const houses = mergeCollectedHouses(monthHouses, liveHouses, historicallyCollectedHouses);
+        const housesWithNearby = mergeCollectedHouses(houses, nearbyCollectedHouses);
         const source = {
             beatId: beat.id,
             status: "ready",
@@ -1348,9 +1352,9 @@ export default function BeatHouseRoutePlanner({
             liveCount: liveHouses.length,
         };
         setFenceSource(source);
-        const candidate = createEmployeeGeofence(houses, neighboringGeofences, {
+        const candidate = createEmployeeGeofence(housesWithNearby, neighboringGeofences, {
             distanceLimitMeters,
-            existingFencePolygons: existingBeatFence,
+            existingFencePolygons: apiBeatFence,
             neighborMode,
         });
         if (candidate.geometryError) {
@@ -1685,60 +1689,29 @@ export default function BeatHouseRoutePlanner({
                                 <div>
                                     <h2 className="section-heading font-semibold text-slate-900"><SectionIcon icon={Hexagon} tone="violet"/>Rebuild Beat Geofence</h2>
                                     <p className="mt-1 text-sm text-slate-600">
-                                        Candidate uses every house collected at least once in the last 30 days or today, regardless of scanner. Rebuild loads the employee&apos;s 30-day report and today&apos;s live report.
-                                        {" "}{mappedHistoricalHouseCount.toLocaleString()} mappable;{" "}
-                                        {employeeGeofenceCandidate.missingHouseIds.length.toLocaleString()} missing coordinates.
+                                        Every house this employee collected inside the Beat or within {distanceLimitMeters} m of its boundary goes inside the new fence. Houses further away stay outside: they count as collected outside the Beat. Where a nearby house lies in a neighbouring Beat&apos;s fence, that fence is reduced.
                                     </p>
                                     <p className="mt-1 text-xs text-slate-500">
-                                        {neighborMode === "take"
-                                            ? "Collected houses inside a neighboring Beat's fence (within the distance limit) move to this Beat, and that Beat's fence is reduced so the fences do not overlap."
-                                            : neighborMode === "trim"
-                                                ? "The candidate is trimmed to neighboring Beat boundaries so its edges align without overlapping their fences."
-                                                : "The candidate is not trimmed, so it may overlap neighboring Beat fences."}
+                                        Uses the employee&apos;s 30-day report and today&apos;s live report.
+                                        {employeeGeofenceCandidate.missingHouseIds.length > 0 &&
+                                            ` ${employeeGeofenceCandidate.missingHouseIds.length.toLocaleString()} house(s) have no coordinates.`}
                                     </p>
-                                    <div className="mt-2 flex flex-wrap items-center gap-x-5 gap-y-2 text-sm text-slate-700">
-                                        <label className="inline-flex items-center gap-2">
-                                            <span className="font-medium">Distance limit</span>
-                                            <input
-                                                type="number"
-                                                inputMode="numeric"
-                                                min={MIN_DISTANCE_LIMIT_METERS}
-                                                max={MAX_DISTANCE_LIMIT_METERS}
-                                                step={10}
-                                                value={distanceLimitInput}
-                                                onChange={(event) => setDistanceLimitInput(event.target.value)}
-                                                onBlur={() => setDistanceLimitInput(String(distanceLimitMeters))}
-                                                className="w-24 rounded border border-slate-300 bg-white px-2 py-1 tabular-nums"
-                                                aria-describedby="distance-limit-help"
-                                            />
-                                            <span>m</span>
-                                        </label>
-                                        <label className="inline-flex items-center gap-2">
-                                            <span className="font-medium">Houses in a neighboring Beat</span>
-                                            <select
-                                                value={neighborMode}
-                                                onChange={(event) => setNeighborMode(event.target.value)}
-                                                className="rounded border border-slate-300 bg-white px-2 py-1"
-                                            >
-                                                <option value="take">Include them and resize the neighboring Beat</option>
-                                                <option value="trim">Leave them out</option>
-                                            </select>
-                                        </label>
-                                    </div>
-                                    <p id="distance-limit-help" className="mt-1 text-xs text-slate-500">
-                                        {existingBeatFence.length
-                                            ? `Collected houses more than ${distanceLimitMeters} m outside this Beat's existing boundary are left out of the new fence.`
-                                            : `This Beat has no usable boundary, so houses more than ${distanceLimitMeters} m from every other collected house are left out.`}
-                                        {` Allowed: ${MIN_DISTANCE_LIMIT_METERS}–${MAX_DISTANCE_LIMIT_METERS} m.`}
-                                    </p>
-                                    <p className="mt-1 text-xs text-slate-600">
-                                        Coverage check: {historicalHouseCoveragePercent == null
-                                            ? "No mappable historical locations to verify."
-                                            : `${coveredHistoricalHouseCount.toLocaleString()} of ${mappedHistoricalHouseCount.toLocaleString()} mapped historical locations inside (${historicalHouseCoveragePercent}%).`}
-                                        {employeeGeofenceCandidate.outlierHouseIds.length > 0 &&
-                                            ` ${employeeGeofenceCandidate.outlierHouseIds.length.toLocaleString()} location(s) beyond the ${distanceLimitMeters} m limit left out.`}
-                                        {" "}This checks recorded point coverage, not the original GPS coordinate accuracy.
-                                    </p>
+                                    <label className="mt-2 inline-flex items-center gap-2 text-sm text-slate-700">
+                                        <span className="font-medium">Distance limit</span>
+                                        <input
+                                            type="number"
+                                            inputMode="numeric"
+                                            min={MIN_DISTANCE_LIMIT_METERS}
+                                            max={MAX_DISTANCE_LIMIT_METERS}
+                                            step={10}
+                                            value={distanceLimitInput}
+                                            onChange={(event) => setDistanceLimitInput(event.target.value)}
+                                            onBlur={() => setDistanceLimitInput(String(distanceLimitMeters))}
+                                            className="w-24 rounded border border-slate-300 bg-white px-2 py-1 tabular-nums"
+                                            title={`Allowed: ${MIN_DISTANCE_LIMIT_METERS}–${MAX_DISTANCE_LIMIT_METERS} m`}
+                                        />
+                                        <span>m</span>
+                                    </label>
                                 </div>
                                 {!geofencePreview || geofencePreview.beatId !== beat.id ? (
                                     <button
@@ -1765,25 +1738,10 @@ export default function BeatHouseRoutePlanner({
                                     </ul>
                                 </details>
                             )}
-                            {sharedHouseListings.length > 0 && (
-                                <details className="mt-3 text-sm text-rose-900">
-                                    <summary className="cursor-pointer font-medium">
-                                        Houses also listed in another Beat ({sharedHouseListings.length.toLocaleString()})
-                                    </summary>
-                                    <p className="mt-1 text-xs text-rose-800">
-                                        The API lists each of these House IDs in this Beat and in at least one other Beat of this ULB. A fence cannot decide who owns them; ask the API team to keep each house in one Beat.
-                                    </p>
-                                    <ul className="mt-2 max-h-40 list-inside list-disc overflow-y-auto rounded border border-rose-200 bg-white p-2">
-                                        {sharedHouseListings.map((item) => (
-                                            <li key={item.houseId}>{item.houseId} · also in {item.others.join(", ")}</li>
-                                        ))}
-                                    </ul>
-                                </details>
-                            )}
                             {employeeGeofenceCandidate.outlierHouseIds.length > 0 && (
                                 <details className="mt-3 text-sm text-amber-900">
                                     <summary className="cursor-pointer font-medium">
-                                        Houses left out as too far away ({employeeGeofenceCandidate.outlierHouseIds.length})
+                                        Collected more than {distanceLimitMeters} m outside the Beat: stay outside ({employeeGeofenceCandidate.outlierHouseIds.length})
                                     </summary>
                                     <p className="mt-1 text-xs text-amber-800">
                                         Each of these houses is {outlierRuleText(employeeGeofenceCandidate)}. Raise the distance limit to include them, or check whether their coordinates are wrong.
@@ -1805,53 +1763,24 @@ export default function BeatHouseRoutePlanner({
                                             {fenceSource.liveLoaded
                                                 ? `, ${fenceSource.liveCount.toLocaleString()} collected today in the live report.`
                                                 : "; today's live report could not be loaded."}
+                                            {nearbyCollectedHouses.length > 0 &&
+                                                ` Also includes ${nearbyCollectedHouses.length.toLocaleString()} house(s) this employee collected within ${distanceLimitMeters} m outside the boundary that are listed in another Beat.`}
                                         </p>
                                     )}
                                     <p className="font-medium text-slate-900">
-                                        Preview: {Math.max(0, geofencePreview.includedHouseIds.length - geofencePreview.outsideHouseIds.length).toLocaleString()} of {geofencePreview.includedHouseIds.length.toLocaleString()} mappable historical locations covered.
-                                        {geofencePreview.missingHouseIds.length > 0 &&
-                                            ` ${geofencePreview.missingHouseIds.length.toLocaleString()} historical houses lack coordinates.`}
+                                        New fence: {Math.max(0, geofencePreview.includedHouseIds.length - geofencePreview.outsideHouseIds.length).toLocaleString()} collected house(s) inside (inside the Beat or within {geofencePreview.distanceLimitMeters} m).
                                         {geofencePreview.outlierHouseIds.length > 0 &&
-                                            ` ${geofencePreview.outlierHouseIds.length.toLocaleString()} location(s) ${outlierRuleText(geofencePreview)} were left out.`}
+                                            ` ${geofencePreview.outlierHouseIds.length.toLocaleString()} house(s) more than ${geofencePreview.distanceLimitMeters} m away stay outside (collected outside the Beat).`}
                                     </p>
-                                    <p className={geofencePreview.outsideHouseIds.length ? "mt-1 text-red-700" : "mt-1 text-emerald-700"}>
-                                        {geofencePreview.outsideHouseIds.length
-                                            ? `${geofencePreview.outsideHouseIds.length} mapped historical locations fall inside neighboring Beat fences, so the trimmed candidate leaves them out. Choose "Move to this Beat" to take them, or keep the fence anyway.`
-                                            : geofencePreview.neighborMode === "take" && geofencePreview.neighborUpdates?.length
-                                                ? "Every mappable historical location is inside the candidate. The neighboring fences shown in orange will be reduced so nothing overlaps."
-                                                : geofencePreview.trimmedToNeighbors || geofencePreview.neighborMode === "take"
-                                                    ? "Every mappable historical location is inside the candidate, and neighboring fence overlaps have been removed."
-                                                    : "Every mappable historical location is inside the candidate. It may overlap neighboring Beat fences."}
-                                    </p>
-                                    {geofencePreview.overlappingNeighborNames.length > 0 && geofencePreview.neighborMode !== "take" && (
-                                        <p className="mt-1 text-xs text-slate-600">
-                                            {geofencePreview.neighborMode === "overlap" ? "Overlaps" : "Shared edges aligned with"}: {geofencePreview.overlappingNeighborNames.join(", ")}.
-                                        </p>
-                                    )}
-                                    {(geofencePreview.builtAreaCount > 1 || geofencePreview.keptAreaCount > 0) && (
-                                        <p className="mt-1 text-xs text-slate-600">
-                                            {geofencePreview.builtAreaCount.toLocaleString()} area(s) rebuilt around collected houses
-                                            {geofencePreview.keptAreaCount > 0 &&
-                                                `; ${geofencePreview.keptAreaCount.toLocaleString()} existing area(s) with no collected houses kept unchanged (for example an office area shared by every Beat)`}.
-                                        </p>
-                                    )}
-                                    {(geofencePreview.contestedNeighbors || []).map((item) => (
-                                        <p key={`contested-${item.neighborId}`} className="mt-1 text-xs text-amber-800">
-                                            Not taken from {item.neighborName}: {item.collectedHouses.toLocaleString()} collected house(s) of this Beat lie inside its fence, but
-                                            {item.reasons.includes("mostly")
-                                                ? ` ${item.neighborHouses.toLocaleString()} of its own houses are there too, so that area stays with ${item.neighborName}.`
-                                                : " taking them would leave a hole in its fence."}
-                                            {" "}They are listed as outside the new fence.
-                                        </p>
-                                    ))}
                                     {(geofencePreview.takenHouses || []).map((taken) => (
                                         <details key={taken.neighborId} className="mt-2 text-sm text-orange-900">
                                             <summary className="cursor-pointer font-medium">
-                                                From {taken.neighborName}: {taken.collectedHouseIds.length.toLocaleString()} collected house(s) move to this Beat
-                                                {taken.neighborHouseIds.length > 0 && `; ${taken.neighborHouseIds.length.toLocaleString()} of its listed houses are inside the new fence`}
+                                                {taken.neighborName}&apos;s fence is reduced: {taken.collectedHouseIds.length.toLocaleString()} house(s) this employee collected there move inside this Beat
+                                                {taken.neighborHouseIds.length > taken.collectedHouseIds.length &&
+                                                    `; ${(taken.neighborHouseIds.length - taken.collectedHouseIds.length).toLocaleString()} other house(s) of its list are in that area too`}
                                             </summary>
                                             <p className="mt-1 text-xs text-orange-800">
-                                                {taken.neighborName}&apos;s fence is reduced by the area the new fence covers. Only the fences change for this session; house assignments in the API are not changed.
+                                                Only the fences change for this session; house lists in the API are not changed.
                                             </p>
                                             <ul className="mt-2 max-h-32 list-inside list-disc overflow-y-auto rounded border border-orange-200 bg-orange-50 p-2">
                                                 {[...new Set([...taken.collectedHouseIds, ...taken.neighborHouseIds])].map((houseId, index) => (
@@ -1860,10 +1789,15 @@ export default function BeatHouseRoutePlanner({
                                             </ul>
                                         </details>
                                     ))}
+                                    {(geofencePreview.contestedNeighbors || []).map((item) => (
+                                        <p key={`contested-${item.neighborId}`} className="mt-1 text-xs text-amber-800">
+                                            {item.collectedHouses.toLocaleString()} of these houses lie inside {item.neighborName}&apos;s fence in an area that cannot be cut out without leaving a hole in it, so both fences cover that area.
+                                        </p>
+                                    ))}
                                     {geofencePreview.outsideHouseIds.length > 0 && (
                                         <details className="mt-2 text-sm text-red-800">
                                             <summary className="cursor-pointer font-medium">
-                                                Houses outside the aligned candidate ({geofencePreview.outsideHouseIds.length})
+                                                Within {geofencePreview.distanceLimitMeters} m but not inside the new fence ({geofencePreview.outsideHouseIds.length})
                                             </summary>
                                             <ul className="mt-2 max-h-32 list-inside list-disc overflow-y-auto rounded border border-red-200 bg-red-50 p-2">
                                                 {geofencePreview.outsideHouseIds.map((houseId, index) => (
@@ -1882,7 +1816,7 @@ export default function BeatHouseRoutePlanner({
                                                 onClick={() => handleKeepGeofence(true)}
                                                 className="rounded bg-amber-600 px-3 py-2 text-sm font-semibold text-white hover:bg-amber-700"
                                             >
-                                                Keep anyway ({geofencePreview.outsideHouseIds.length.toLocaleString()} houses outside)
+                                                Keep new fence ({geofencePreview.outsideHouseIds.length.toLocaleString()} houses not inside)
                                             </button>
                                         ) : (
                                             <button

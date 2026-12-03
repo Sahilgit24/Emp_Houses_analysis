@@ -9,6 +9,7 @@ import {
 } from "../components/ui/dialog";
 import {Avatar, HeroIcon, SectionIcon, StatIcon} from "./common/Decor.jsx";
 import {findOutsideBeatCollectionAlerts, groupAlertsByUlb} from "../data/employeeAlerts.js";
+import {BEAT_LIMIT_METERS} from "../data/beatLocation.js";
 
 const LIVE_DATE = "live";
 
@@ -115,6 +116,7 @@ function EmployeeHouses({employee}) {
                             <th className="p-3">Collection date</th>
                             <th className="p-3">House ID</th>
                             <th className="p-3">Beat recorded</th>
+                            <th className="p-3">Distance outside Beat</th>
                         </tr>
                     </thead>
                     <tbody>
@@ -123,6 +125,9 @@ function EmployeeHouses({employee}) {
                                 <td className="p-3 text-slate-700">{alert.date}</td>
                                 <td className="p-3"><span className="id-chip">{alert.houseId}</span></td>
                                 <td className="p-3 text-slate-700">{alert.beatName}</td>
+                                <td className="p-3 tabular-nums text-slate-700">
+                                    {alert.distanceMeters != null ? `${alert.distanceMeters.toLocaleString()} m` : "Location unknown"}
+                                </td>
                             </tr>
                         ))}
                     </tbody>
@@ -181,7 +186,7 @@ export default function EmployeeAlerts({
                         <p className="text-sm font-semibold text-amber-700">Collection monitoring</p>
                         <h1 className="mt-1 text-2xl font-bold text-slate-900">Employee Alerts</h1>
                         <p className="mt-1 text-sm text-slate-600">
-                            Collections recorded for an employee in a different assigned Beat.
+                            Houses an employee collected more than {BEAT_LIMIT_METERS} m outside their own Beat boundary.
                         </p>
                     </div>
                 </header>
@@ -236,7 +241,7 @@ export default function EmployeeAlerts({
                     )}
                 </section>
                 <p className="text-xs text-slate-500">
-                    Alerts use the shared date selection or include every verified collection in the applied range. A scanner ID must match an employee assigned to a different loaded Beat.
+                    Alerts use the shared date selection or every collection in the applied range. A house is outside when it lies more than {BEAT_LIMIT_METERS} m outside the collecting employee&apos;s own Beat fence, whichever Beat lists it; houses inside the fence or within {BEAT_LIMIT_METERS} m of it count as the employee&apos;s Beat (Rebuild Beat Geofence brings them inside). When a house has no coordinates or the employee has no fence, a house in another Beat&apos;s list (and not in the employee&apos;s own) is counted as outside.
                 </p>
             </div>
 

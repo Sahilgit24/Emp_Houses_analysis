@@ -33,7 +33,7 @@ test("alerts for verified collections in another Beat on the selected date", () 
 
     assert.equal(alerts.length, 1);
     assert.deepEqual(alerts[0], {
-        id: "2026-11-17-7-3339-other-beat-H-OUTSIDE",
+        id: "2026-11-17-7-3339-H-OUTSIDE",
         date: "2026-11-17",
         houseId: "H-OUTSIDE",
         employeeId: "7",
@@ -42,7 +42,31 @@ test("alerts for verified collections in another Beat on the selected date", () 
         ulbId: "3339",
         ulbName: "Amalner Nagar Parishad",
         beatName: "Beat other-beat",
+        distanceMeters: null,
+        rule: "list",
     });
+});
+
+test("uses the house location against the scanner's own fence when it is known", () => {
+    // Fence: a small square; about 0.0009 degrees of latitude is 100 m.
+    const fence = [[[20.5, 79.98], [20.5, 79.981], [20.501, 79.981], [20.501, 79.98]]];
+    const beatWith = (id, employeeId, houses, fencePolygons = []) => ({
+        ulbId: "u",
+        data: {beats: [{id, beatName: `Beat ${id}`, assignedEmployee: {id: employeeId, name: `E${employeeId}`}, houses, fencePolygons}]},
+    });
+    const scan = [{date: "2026-11-17", scannerUserId: "7"}];
+    const alerts = findOutsideBeatCollectionAlerts([
+        beatWith("own", "7", [{houseId: "OWN-FAR", lat: 20.505, lon: 79.9805, historyEvents: scan}], fence),
+        beatWith("next", "8", [
+            {houseId: "NEAR", lat: 20.5014, lon: 79.9805, historyEvents: scan},
+            {houseId: "FAR", lat: 20.505, lon: 79.9805, historyEvents: scan},
+            {houseId: "INSIDE", lat: 20.5005, lon: 79.9805, historyEvents: scan},
+        ]),
+    ], [{id: "u", name: "U"}], {}, "2026-11-17");
+    // Within 100 m of his fence counts as his Beat even in another Beat's list; more than
+    // 100 m away is outside, even when the house is in his own list.
+    assert.deepEqual(alerts.map((alert) => alert.houseId).sort(), ["FAR", "OWN-FAR"]);
+    assert.ok(alerts.every((alert) => alert.rule === "location" && alert.distanceMeters > 100));
 });
 
 test("excludes own-Beat scans, other dates, unassigned scanners, and duplicate records", () => {
